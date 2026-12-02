@@ -23586,6 +23586,10 @@ _JOIN_PAGE_HTML = """<!DOCTYPE html>
           <span class="fl">&#127480;&#127462;</span>
           <span>السعودية<small>&#8207;+966</small></span>
         </button>
+        <button class="cbtn" data-cc="253" data-flag="&#127465;&#127471;">
+          <span class="fl">&#127465;&#127471;</span>
+          <span>جيبوتي<small>&#8207;+253</small></span>
+        </button>
       </div>
     </div>
 
@@ -23651,6 +23655,7 @@ _JOIN_PAGE_HTML = """<!DOCTYPE html>
 (function () {
   "use strict";
   var st = { cc: "967", flag: "\\uD83C\\uDDFE\\uD83C\\uDDEA", phone: "", busy: false };
+  var PH = { "967": "7XXXXXXXX", "966": "5XXXXXXXX", "253": "77XXXXXX" };
   var $ = function (id) { return document.getElementById(id); };
   function show(id) {
     var steps = ["s1", "s2", "s3", "s3p", "s4"];
@@ -23696,7 +23701,7 @@ _JOIN_PAGE_HTML = """<!DOCTYPE html>
       st.flag = b.getAttribute("data-flag");
       $("pfx").textContent = "+" + st.cc;
       $("s2title").innerHTML = st.flag + " أدخل رقمك";
-      $("phone").placeholder = st.cc === "967" ? "7XXXXXXXX" : "5XXXXXXXX";
+      $("phone").placeholder = PH[st.cc] || "رقمك";
       $("phone").value = "";
       clr("m2");
       show("s2");
