@@ -5450,6 +5450,10 @@ class Monitor:
         # (ChannelGate) تقرؤها لتطرد المشترك غير الحي فورًا (أمر المُشغّل
         # 2026-11-23). تُمسح عند READY (اتصال ناجح) وعند منح وصول جديد.
         self._terminal_dead_phones: Dict[str, float] = {}
+        # Active Telegram session conflicts (AuthKeyDuplicatedError), exposed
+        # to the dashboard with masked phones. Cleared only after READY or a
+        # different terminal session state replaces the conflict.
+        self._session_conflicts: Dict[str, Dict[str, Any]] = {}
         # Live fleet health snapshot — updated by _joiner_fleet_health_loop
         # (60s cycle) and read by /ready, /api/joined_groups, and the
         # _joiner_worker fleet backoff gate. Keys:
@@ -17402,6 +17406,7 @@ class Monitor:
         الحساب ولا تعطل التنبيه الطرفي أعلاه)."""
         try:
             self._terminal_dead_phones[str(phone)] = time.time()
+            self._session_conflicts.pop(str(phone), None)
         except Exception:
             pass
         gate = getattr(self, 'channel_gate', None)
@@ -17551,6 +17556,7 @@ class Monitor:
                     # مسح البوابة بخبر قديم.
                     try:
                         self._terminal_dead_phones.pop(phone, None)
+                        self._session_conflicts.pop(phone, None)
                     except Exception:
                         pass
                     if role == 'monitor':
@@ -17612,7 +17618,12 @@ class Monitor:
                 # عمدًا: الجلسة حيّة لدى حامل آخر (نشر متداخل على Render
                 # أثناء النشر) وليست إنهاءً من المستخدم — الطرد فيه قد
                 # يفصل كل المشتركين مع كل نشر.
-                if not isinstance(e, AuthKeyDuplicatedError):
+                if isinstance(e, AuthKeyDuplicatedError):
+                    self._session_conflicts[str(phone)] = {
+                        'reason': 'auth_key_duplicated',
+                        'detected_at': time.time(),
+                    }
+                else:
                     self._mark_session_dead(phone, type(e).__name__)
                 logging.error(
                     f"[ACCOUNT] {phone} error: {type(e).__name__}: {e} "
@@ -23006,6 +23017,16 @@ async def api_deploy_check_handler(request):
                 active_monitors += 1
     except Exception:
         pass
+    _session_conflicts = getattr(monitor, '_session_conflicts', {}) or {}
+    report["telegram"]["session_conflicts"] = [
+        {
+            "phone": _redact_phone(phone),
+            "reason": str(info.get('reason', 'auth_key_duplicated')),
+            "detected_at": float(info.get('detected_at', 0) or 0),
+        }
+        for phone, info in _session_conflicts.items()
+    ]
+    report["telegram"]["session_conflicts_count"] = len(_session_conflicts)
     report["telegram"]["monitors_count"] = active_monitors
     report["telegram"]["joiners_count"] = active_joiners
     if active_joiners == 0:
