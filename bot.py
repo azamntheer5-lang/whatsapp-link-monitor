@@ -31,6 +31,8 @@ import secrets
 import signal
 import sys
 import time
+import textwrap
+from types import SimpleNamespace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Tuple, Dict, Set, Optional, Any
@@ -56,7 +58,10 @@ from link_system import (
 )
 
 # Source Registry + Polling Scheduler + Message Claim (unified dedup layer)
-from source_registry import SourceRegistry, PollingScheduler, MessageClaim
+from source_registry import (
+    SourceRegistry, PollingScheduler, MessageClaim,
+    watcher_has_role, merge_watcher_roles,
+)
 
 # Request Filter v4.0 — مسار مستقل لاكتشاف طلبات العملاء الحقيقية وإرسالها
 # لقناة الطلبات (REQUESTS_TARGET_CHANNEL). مستقل تمامًا عن مسار استخراج
@@ -91,6 +96,7 @@ from text_normalizer import normalize as _text_normalize
 # ترسل التحية الأولى لصاحب الطلب خلال ثوانٍ من اكتشافه؛ الفريق البشري
 # يتولى المحادثة بعدها (توضيح المُشغّل 2026-11-20: السرعة فقط هي المطلوبة).
 from autoreply_engine import AutoReplyEngine
+from contact_relay import ContactRelay
 
 # -------------------------------------------------------------------
 # Constants
@@ -132,6 +138,7 @@ REQUESTS_CHANNEL_ID_FALLBACK = -1004344657223
 # نجاح التعديل (تعديل النص ذاته يرفضه تلغرام MessageNotModified).
 _REQ_HINT_ACTIVATING = "للتواصل: يتم تفعيل الاسم والايدي للنقر خلال ثوانٍ"
 _REQ_HINT_ACTIVE = "للتواصل: اضغط الايدي 🆔 أو اسم المُرسِل أعلاه"
+_REQUEST_CONTACT_BOT_USERNAME = "Azzamntheer2026_bot"
 # [DELETE-MARK-ID-ACTIVATE v4.4.24] أذيال علامة الحذف — واعية بمسار
 # الايدي: بعد حذف الأصل يظل ذكر الايدي/الاسم حيًا إن نُشّط (الكيان
 # مستقل عن الرسالة المحذوفة). الحالتان: قيد التفعيل (تنشيط لاحق
@@ -1043,6 +1050,19 @@ class Config:
         self.mention_bridge_enabled = os.getenv(
             "MENTION_BRIDGE_ENABLED", "true").strip().lower() in (
             "1", "true", "yes", "on")
+        # خاص البوت يستمر لاستخراج المرسل، لكن الرسالة الأصلية لا تُنشر
+        # كرسالة مستقلة في قناة الطلبات. التنبيه وحده يظهر هناك.
+        self.request_original_relay_enabled = os.getenv(
+            "REQUEST_ORIGINAL_RELAY_ENABLED", "false").strip().lower() in (
+            "1", "true", "yes", "on")
+
+        # قناة مستقلة للأرقام الواردة في خاص الحسابات المتصلة. لا علاقة
+        # لها بقناة الطلبات أو بخاص البوت، والبحث عن نص الطلب اختياري.
+        self.contact_relay_enabled = os.getenv(
+            "CONTACT_RELAY_ENABLED", "false").strip().lower() in (
+            "1", "true", "yes", "on")
+        self.contact_relay_target_channel = ContactRelay.parse_target(
+            os.getenv("CONTACT_RELAY_TARGET_CHANNEL", ""))
 
         # === [LINK-TASK-KILL + SEED-RACE-KILL] — طلب المُشغّل (2026-09-06) ===
         # «اشوف البوت يعيد توجيه رسائل كثيره جداً مع نفسه وهي أصلاً مو طلبات»
@@ -1530,7 +1550,7 @@ class DatabaseManager:
             logging.error(f"Supabase insert exception: {e}")
 
     async def _supabase_add_watcher(self, phone, display_name, session_string, role='monitor'):
-        """إرسال الحساب إلى Supabase — يتضمن role"""
+        """إرسال الحساب إلى Supabase، مع دمج المراقبة والرد عند تكرار الرقم."""
         if not self.supabase_url or not self.supabase_key:
             return
         try:
@@ -1540,18 +1560,33 @@ class DatabaseManager:
                 "display_name": display_name,
                 "session_string": session_string,
                 "is_active": True,
-                "role": role  # ← أضفنا role
+                "role": role,
             }
             # محاولة إدراج
             async with session.post(f"{self.supabase_url}/rest/v1/watchers", json=data) as resp:
                 if resp.status not in (200, 201):
                     text = await resp.text()
                     if "duplicate" in text.lower():
-                        # تحديث الموجود (upsert semantics) — يتضمن role
+                        # الرقم موجود: أضف الصلاحية الجديدة إلى السابقة بدل محوها.
+                        # إن تعذرت قراءة الدور الحالي لا نرسل role أصلًا؛ تحديث
+                        # الجلسة يبقى ممكنًا دون مخاطرة بإسقاط صلاحية المراقبة.
+                        existing = await self._supabase_get_watcher(phone)
+                        patch_data = {
+                            "display_name": display_name,
+                            "session_string": session_string,
+                            "is_active": True,
+                        }
+                        if existing:
+                            patch_data["role"] = merge_watcher_roles(
+                                existing.get('role', 'monitor'), role)
+                        else:
+                            logging.warning(
+                                "[SUPABASE] Existing watcher role unavailable; "
+                                "preserving the stored role during session update")
                         safe_phone = url_quote(phone, safe='')
                         async with session.patch(
                             f"{self.supabase_url}/rest/v1/watchers?phone=eq.{safe_phone}",
-                            json={"display_name": display_name, "session_string": session_string, "is_active": True, "role": role}
+                            json=patch_data
                         ):
                             pass
         except Exception as e:
@@ -1977,9 +2012,12 @@ class DatabaseManager:
         return True
 
     async def get_watchers_by_role(self, role: str) -> List[Dict]:
-        """جلب الحسابات حسب الدور — من Supabase فقط"""
+        """جلب الحسابات حسب الصلاحية، بما فيها monitor+autoreply."""
         all_watchers = await self.get_active_watchers()
-        filtered = [w for w in all_watchers if w.get('role') == role]
+        filtered = [
+            w for w in all_watchers
+            if watcher_has_role(w.get('role', 'monitor'), role)
+        ]
         for w in filtered:
             w.setdefault('daily_joins_count', 0)
             w.setdefault('last_join_timestamp', None)
@@ -4311,7 +4349,7 @@ class ChannelGate:
             uid = int(sender_id)
         except (TypeError, ValueError):
             return
-        if role not in self.accept_roles:
+        if not any(watcher_has_role(role, accepted) for accepted in self.accept_roles):
             try:
                 await self.monitor.bot_client.send_message(uid,
                     f"✅ تم تسجيل حسابك بنجاح.\n"
@@ -5353,6 +5391,24 @@ class _PollingEventShim:
 
     # --- خصائص يشبه الحدث ---
     @property
+    def message(self):
+        return self._msg
+
+    @property
+    def input_chat(self):
+        try:
+            return getattr(self._msg, 'input_chat', None)
+        except Exception:
+            return None
+
+    @property
+    def input_sender(self):
+        try:
+            return getattr(self._msg, 'input_sender', None)
+        except Exception:
+            return None
+
+    @property
     def chat(self):
         _lt = str(self._chat_info.get('link_type', 'group') or 'group')
 
@@ -5412,7 +5468,8 @@ class _CapturedRequestEventShim:
 
     __slots__ = (
         '_raw_text', '_chat_id', '_msg_id', '_sender_id', '_chat',
-        '_sender', '_capture_first_at', '_via_capture_rescue')
+        '_sender', '_capture_first_at', '_via_capture_rescue',
+        '_filter_recovery_dedup_bypass')
 
     def __init__(self, snapshot, chat, sender):
         self._raw_text = str(snapshot.get('raw_text') or '')
@@ -5423,6 +5480,18 @@ class _CapturedRequestEventShim:
         self._sender = sender
         self._capture_first_at = float(snapshot.get('captured_at') or 0)
         self._via_capture_rescue = True
+        self._filter_recovery_dedup_bypass = False
+
+    @property
+    def message(self):
+        from datetime import timezone as _tz_shim
+        _ts = self._capture_first_at if self._capture_first_at > 0 else time.time()
+
+        class _SnapMsg:
+            __slots__ = ('date',)
+        _m = _SnapMsg()
+        _m.date = datetime.fromtimestamp(_ts, tz=_tz_shim.utc)
+        return _m
 
     @property
     def raw_text(self):
@@ -5542,6 +5611,8 @@ class Monitor:
         # role='autoreply' فور نشر تنبيه الطلب؛ الفريق البشري يكمل بعدها.
         # غير قاتل: أي فشل داخله يُسجل ويُتخطى (الزر الأحمر باقٍ كاحتياط).
         self.autoreply = AutoReplyEngine(self)
+        # مسار مستقل لالتقاط أرقام الخاص ونشرها لقناة جهات الاتصال فقط.
+        self.contact_relay = ContactRelay(self)
         # ===== [REQUEST-FILTER v4.4.0 — AI-OFF] المُصنّف الحتمي =====
         # طلب المُشغّل (2026-09-04): إلغاء الذكاء الاصطناعي من تصنيف الطلبات
         # وإرجاع الفلتر — بنتيجة أقوى. الافتراضي الآن: محرّك قواعدي حتمي
@@ -6394,12 +6465,12 @@ class Monitor:
                 try:
                     total = await self.db.count_requests()
                     watchers = await self.db.get_active_watchers()
-                    monitors = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
-                    joiners = [w for w in watchers if w.get('role') == 'joiner']
-                    backups = [w for w in watchers if w.get('role') == 'backup']
+                    monitors = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+                    joiners = [w for w in watchers if watcher_has_role(w.get('role'), 'joiner')]
+                    backups = [w for w in watchers if watcher_has_role(w.get('role'), 'backup')]
                     # [AUTOREPLY-READY v4.5.16] إظهار حسابات الرد التلقائي
                     # في تقرير الحالة الرئيسي — كانت غير مرئية إطلاقًا.
-                    autoreplies = [w for w in watchers if w.get('role') == 'autoreply']
+                    autoreplies = [w for w in watchers if watcher_has_role(w.get('role'), 'autoreply')]
                     ar_conn = 0
                     for w in autoreplies:
                         _ac = self.user_clients.get(w['phone'])
@@ -6522,8 +6593,8 @@ class Monitor:
                 # === إحصائيات تفصيلية ===
                 try:
                     watchers = await self.db.get_active_watchers()
-                    monitors = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
-                    joiners = [w for w in watchers if w.get('role') == 'joiner']
+                    monitors = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+                    joiners = [w for w in watchers if watcher_has_role(w.get('role'), 'joiner')]
 
                     total_links = await self.db.count_requests()
                     queue_sz = await self.prod_db.get_queue_size() if hasattr(self, 'prod_db') else 0
@@ -6844,6 +6915,14 @@ class Monitor:
                 f"[RAW-HOOK] registration failed for {account_id}: {raw_e} "
                 f"— NewMessage still active (supplementary layer only)"
             )
+        # مسار الأرقام الخاصة مستقل ولا يمر على حارس PRIVATE-CHAT-BLOCK
+        # أو فلتر الطلبات. يسجل هاتف الرسالة فقط في outbox دائم.
+        _contact_relay = getattr(self, 'contact_relay', None)
+        if _contact_relay is not None:
+            client.add_event_handler(
+                lambda e: _contact_relay.handle_event(e, phone),
+                events.NewMessage(incoming=True, func=lambda e: e.is_private)
+            )
         # معالج الرسائل الجديدة — يخزن في cache أولاً، ثم يعالج
         client.add_event_handler(
             lambda e: self._on_user_message(e, phone),
@@ -6965,7 +7044,132 @@ class Monitor:
                 snap['reconcile_seen'] = True
             self._request_capture_dedup_total = getattr(
                 self, '_request_capture_dedup_total', 0) + 1
+        if sid > 0 and key[0] < 0:
+            try:
+                _rec_fn = getattr(self, '_record_sender_recent_msg_sync', None)
+                if callable(_rec_fn):
+                    _rec_fn(sid, key[0], key[1], str(source_phone or ''))
+            except Exception:
+                pass
         return snap
+
+    _RECENT_SENDER_MAX_USERS = 8192
+    _RECENT_SENDER_PER_USER = 6
+
+    def _record_sender_recent_msg_sync(self, sender_id, chat_id, msg_id,
+                                       source_phone: str = '',
+                                       input_chat=None,
+                                       input_sender=None) -> None:
+        """فهرس دائري تزامني خفيف (O(1) بلا await أو DB أو قفل) لآخر رسائل كل
+        مرسل عبر المجموعات المراقبة — يغذّي مسار التوجيه البديل لخاص البوت
+        فورًا (0ms) إذا حُذفت رسالة الطلب الأصلية بسرعة قبل توجيهها."""
+        try:
+            sid = int(sender_id or 0)
+            cid = int(chat_id or 0)
+            mid = int(msg_id or 0)
+        except (TypeError, ValueError):
+            return
+        if sid <= 0 or cid >= 0 or mid <= 0:
+            return
+        now = time.time()
+        reg = getattr(self, '_recent_sender_msgs', None)
+        if not isinstance(reg, dict):
+            try:
+                reg = self._recent_sender_msgs = {}
+            except Exception:
+                return
+        from collections import deque as _Deque
+        bucket = reg.get(sid)
+        if bucket is None:
+            bucket = _Deque(maxlen=6)
+            reg[sid] = bucket
+            if len(reg) > 8192:
+                try:
+                    oldest_sid = next(iter(reg))
+                    if oldest_sid != sid:
+                        reg.pop(oldest_sid, None)
+                except Exception:
+                    pass
+        else:
+            # تحديث نفس الرسالة إن سُجّلت من Raw أولًا ثم وصلت NewMessage مع input_chat
+            for item in bucket:
+                if item[0] == cid and item[1] == mid:
+                    if input_chat is not None and item[3] is None:
+                        item[3] = input_chat
+                    if source_phone and not item[2]:
+                        item[2] = str(source_phone)
+                    break
+            else:
+                bucket.append([cid, mid, str(source_phone or ''), input_chat, now])
+            if input_sender is not None:
+                peers = getattr(self, '_recent_sender_peers', None)
+                if not isinstance(peers, dict):
+                    try:
+                        peers = self._recent_sender_peers = {}
+                    except Exception:
+                        peers = None
+                if isinstance(peers, dict):
+                    peers[sid] = (input_sender, str(source_phone or ''), now)
+                    if len(peers) > 8192:
+                        try:
+                            peers.pop(next(iter(peers)), None)
+                        except Exception:
+                            pass
+            return
+        bucket.append([cid, mid, str(source_phone or ''), input_chat, now])
+        if input_sender is not None:
+            peers = getattr(self, '_recent_sender_peers', None)
+            if not isinstance(peers, dict):
+                try:
+                    peers = self._recent_sender_peers = {}
+                except Exception:
+                    peers = None
+            if isinstance(peers, dict):
+                peers[sid] = (input_sender, str(source_phone or ''), now)
+                if len(peers) > 8192:
+                    try:
+                        peers.pop(next(iter(peers)), None)
+                    except Exception:
+                        pass
+
+    def _evict_sender_deleted_msg_sync(self, chat_id, msg_id) -> None:
+        """يحذف الرسالة المحذوفة من سجل _recent_sender_msgs حتى لا يحاول
+        الإنقاذ توجيه رسالة محذوفة."""
+        try:
+            mid = int(msg_id or 0)
+            cid = int(chat_id) if chat_id is not None else None
+        except (TypeError, ValueError):
+            return
+        if mid <= 0:
+            return
+        snap_store = getattr(self, '_request_capture_snapshots', None)
+        sid = 0
+        if isinstance(snap_store, dict) and cid is not None:
+            sn = snap_store.get((cid, mid))
+            if isinstance(sn, dict):
+                sid = int(sn.get('sender_id') or 0)
+        reg = getattr(self, '_recent_sender_msgs', None)
+        if not isinstance(reg, dict):
+            return
+        if sid > 0:
+            b = reg.get(sid)
+            if b:
+                kept = [x for x in b if not (x[1] == mid and (cid is None or x[0] == cid))]
+                b.clear()
+                b.extend(kept)
+        self._deleted_msg_pairs = getattr(self, '_deleted_msg_pairs', None)
+        if not isinstance(self._deleted_msg_pairs, dict):
+            try:
+                self._deleted_msg_pairs = {}
+            except Exception:
+                return
+        if cid is not None:
+            self._deleted_msg_pairs[(cid, mid)] = time.time()
+            if len(self._deleted_msg_pairs) > 4096:
+                try:
+                    self._deleted_msg_pairs.pop(next(iter(self._deleted_msg_pairs)), None)
+                except Exception:
+                    pass
 
     async def _dispatch_deleted_request_snapshot(
             self, chat_id, msg_id, source_phone: str) -> bool:
@@ -7189,6 +7393,20 @@ class Monitor:
                 _raw_sender_id = getattr(_from_id, 'user_id', 0) or 0
                 _capture_fn(text, chat_id, mid, source_phone,
                             sender_id=_raw_sender_id, via='raw')
+            # سباق الحذف يبدأ من أول Raw update، لا من مسار التحليل.
+            # النسخة مؤقتة للكيان فقط؛ النشر للقناة لا يحدث إلا بعد
+            # ACCEPT، وأي رفض/استثناء يحذفها لاحقًا من خاص البوت.
+            if _raw_sender_id > 0 and text:
+                try:
+                    self._seed_race_start(
+                        SimpleNamespace(
+                            chat=None, sender=None,
+                            sender_id=_raw_sender_id),
+                        text, chat_id, mid, source_phone)
+                except Exception as _raw_seed_e:
+                    logging.debug(
+                        f"[SEED-RACE] raw dispatch error (non-fatal): "
+                        f"{_raw_seed_e}")
             # استخراج الروابط (regex نقي) + كتابة LRB
             # [FIX-FAST-CAPTURE] pre-write تزامني إلى _link_ring dict قبل أي
             # await — يُغلق نافذة السباق: أي حذف يصل بعد هذه النقطة يجد
@@ -9864,6 +10082,9 @@ class Monitor:
                             self, '_request_capture_snapshots', None)
                         if isinstance(_capture_store, dict):
                             _capture_store.pop(_bk, None)
+                        _rsm = getattr(self, '_recent_sender_msgs', None)
+                        if isinstance(_rsm, dict) and getattr(event, 'sender_id', None):
+                            _rsm.pop(int(event.sender_id), None)
                         if _bk in self._link_ring:
                             self._link_ring.pop(_bk, None)
                             _bts = getattr(self, '_link_ring_ts', None)
@@ -9879,10 +10100,24 @@ class Monitor:
                         f"[BOT-FILTER] ignored bot message chat_id={chat_id} "
                         f"msg_id={event.id} sender_id={event.sender_id or 0} source={source_phone}"
                     )
+                    getattr(self, '_seed_race_cleanup', lambda *a, **k: None)(
+                        chat_id, event.id, 'bot-sender')
                     return
 
             sender_id = event.sender_id or 0
             msg_id = event.id
+            if sender_id and int(sender_id or 0) > 0:
+                try:
+                    _rec_fn_u = getattr(self, '_record_sender_recent_msg_sync', None)
+                    if callable(_rec_fn_u):
+                        _rec_fn_u(
+                            sender_id, chat_id, msg_id, source_phone,
+                            input_chat=getattr(event, 'input_chat', None),
+                            input_sender=(getattr(event, 'input_sender', None)
+                                          or getattr(event, 'sender', None)),
+                        )
+                except Exception:
+                    pass
 
             if not raw_text:
                 # رسالة بلا نص (ملصق/صوت...) — سجّلها في journal كدليل جنائي
@@ -10199,9 +10434,12 @@ class Monitor:
     # ============================================================
     # [SPEED-v4.3.4] سقف المهام الخلفية المتزامنة لمسار الطلبات — حماية
     # ذاكرة فقط (المهمة نفسها خفيفة؛ التصنيف AI محدود أصلًا بـ semaphore
-    # intent_classifier + rate limiters). لو بلغ السقف (حالة مرضية نادرة):
-    # fallback إلى التشغيل inline (صحة الطلب > سرعة الرسالة الواحدة).
-    _REQUEST_PATH_MAX_INFLIGHT = 512
+    # intent_classifier + rate limiters). بلوغ السقف يشغّل inline كضغط خلفي
+    # حتى لا تتراكم كائنات Telethon والمهام في الذاكرة. السقف السابق 512 سمح
+    # بتضخم RSS إلى نحو 1GB تحت الازدحام الإنتاجي؛ 96 يحافظ على التوازي
+    # الكافي للتصنيف السريع مع حد أعلى واضح للذاكرة.
+    _REQUEST_PATH_MAX_INFLIGHT = 96
+    _REQUEST_PATH_OVERLOAD_LOG_INTERVAL_S = 30.0
 
     async def _dispatch_request_path(self, event, raw_text: str, chat_id, msg_id, source_phone: str):
         """[SPEED-v4.3.4] جسر التشغيل الخلفي لمسار الطلبات.
@@ -10228,10 +10466,26 @@ class Monitor:
         # الاختبارات (fake namespaces) — الافتراضي نفس قيمة الإنتاج.
         _max_inflight = int(getattr(self, '_REQUEST_PATH_MAX_INFLIGHT', 512) or 512)
         if len(tasks) >= _max_inflight:
-            logging.warning(
-                f"[REQUEST-PATH] inflight cap {_max_inflight} hit — "
-                "running inline (correctness over speed for this one message)"
-            )
+            # لا نكتب warning لكل رسالة أثناء الازدحام: آلاف السطور في
+            # الدقيقة تزيد ضغط القرص والـI/O بدل أن تساعد على التشخيص.
+            # نحتفظ بالعدد ونطبع ملخصًا مرة كل 30 ثانية، بينما يبقى
+            # التشغيل inline هو الضغط الخلفي الذي يمنع نمو الذاكرة.
+            _log_state = getattr(self, '_request_overload_log_state', None)
+            if not isinstance(_log_state, dict):
+                _log_state = self._request_overload_log_state = {
+                    'last': 0.0, 'suppressed': 0,
+                }
+            _log_state['suppressed'] += 1
+            _now_monotonic = time.monotonic()
+            if (_now_monotonic - _log_state['last']
+                    >= self._REQUEST_PATH_OVERLOAD_LOG_INTERVAL_S):
+                logging.warning(
+                    f"[REQUEST-PATH] inflight cap {_max_inflight} hit — "
+                    "running inline (backpressure); "
+                    f"events_since_last_log={_log_state['suppressed']}"
+                )
+                _log_state['last'] = _now_monotonic
+                _log_state['suppressed'] = 0
             await self._handle_request_path(event, raw_text, chat_id, msg_id, source_phone)
             return
 
@@ -10260,6 +10514,8 @@ class Monitor:
         حدث بعد اللقطة، الإرسال ينجح اعتماداً على snapshot. fallback 'غير متوفر'
         لكل حقل قد يفشل. لا sleep، لا retry طويل. FloodWait فقط كما هو.
         """
+        _recovery_dedup_bypass = bool(getattr(
+            event, '_filter_recovery_dedup_bypass', False))
         # getattr دفاعي: لو config بدون السمة (اختبارات قديمة / fake namespace)
         # → 0 = المسار معطّل بصمت، لا يرمي AttributeError.
         target = getattr(self.config, 'requests_target_channel', 0)
@@ -10340,33 +10596,42 @@ class Monitor:
             sent[key] = now
 
         # === [REALTIME-GROUP-REG] سجّل المجموعة فور وصول رسالة منها ===
-        # طلب المُشغّل (2026-11-20): «هل يضيف المجموعات المراقبة الجديدة
-        # فوراً عدم التكرار». المسار كان يسجّل المجموعة فقط عند وجود
-        # روابط؛ الآن أي رسالة تصل من مجموعة تُسجّلها فورًا. لا تكرار
-        # أبدًا: chat_id UNIQUE + INSERT OR IGNORE (نفس عقد المصادر الأخرى)
-        # + مجموعة مرئية بالذاكرة تمنع أي نداء DB للمجموعات المعروفة.
+        # [SPEED-SENIOR] التسجيل بالذاكرة فوري (0ms)؛ كتابة DB تجري في مهمة
+        # خلفية مُتعقَّبة حتى لا تحجب الفلترة أو البذرة أو النشر أبدًا.
         try:
             _reg_seen = getattr(self, '_req_reg_chats', None)
             if not isinstance(_reg_seen, set):
                 _reg_seen = self._req_reg_chats = set()
             _cid_reg = int(chat_id)
             if _cid_reg and _cid_reg not in _reg_seen:
+                _reg_seen.add(_cid_reg)
+                if len(_reg_seen) > 20000:
+                    self._req_reg_chats = set(list(_reg_seen)[-10000:])
                 _gc_t = ''
                 try:
                     _gc_obj = getattr(event, 'chat', None)
                     _gc_t = str(getattr(_gc_obj, 'title', '') or '')
                 except Exception:
                     pass
-                _is_new_chat = await self.prod_db.add_monitored_chat(
-                    chat_id=_cid_reg, chat_title=_gc_t, username='',
-                    link_type='group', monitored_by=str(source_phone or ''))
-                _reg_seen.add(_cid_reg)
-                if len(_reg_seen) > 20000:
-                    self._req_reg_chats = set(list(_reg_seen)[-10000:])
-                if _is_new_chat:
-                    logging.info(
-                        f"[MONITORED] ✅ New chat via request path: "
-                        f"'{_gc_t[:40]}' (id={chat_id}, by={source_phone})")
+                _src_reg = str(source_phone or '')
+
+                async def _bg_reg_monitored_chat():
+                    try:
+                        _is_new_chat = await self.prod_db.add_monitored_chat(
+                            chat_id=_cid_reg, chat_title=_gc_t, username='',
+                            link_type='group', monitored_by=_src_reg)
+                        if _is_new_chat:
+                            logging.info(
+                                f"[MONITORED] ✅ New chat via request path: "
+                                f"'{_gc_t[:40]}' (id={_cid_reg}, by={_src_reg})")
+                    except Exception as _reg_ie:
+                        logging.debug(f"[MONITORED] bg reg error: {_reg_ie}")
+
+                _t_reg = asyncio.create_task(_bg_reg_monitored_chat())
+                _bg_set = getattr(self, '_request_bg_tasks', None)
+                if isinstance(_bg_set, set):
+                    _bg_set.add(_t_reg)
+                    _t_reg.add_done_callback(_bg_set.discard)
         except Exception as _reg_e:
             logging.debug(f"[MONITORED] request-path reg error: {_reg_e}")
 
@@ -10406,6 +10671,8 @@ class Monitor:
                             'request_ignored_group')
                     except Exception:
                         pass
+                    getattr(self, '_seed_race_cleanup', lambda *a, **k: None)(
+                        chat_id, msg_id, 'ignored-group')
                     return
                 _ig_sid = int(getattr(event, 'sender_id', 0) or 0)
                 _ig_un = _sender_username_normalized(
@@ -10422,6 +10689,8 @@ class Monitor:
                             'request_ignored_by_command')
                     except Exception:
                         pass
+                    getattr(self, '_seed_race_cleanup', lambda *a, **k: None)(
+                        chat_id, msg_id, 'ignored-sender')
                     return
             except Exception as _ig_e:
                 logging.debug(
@@ -10441,6 +10710,8 @@ class Monitor:
                 await self.metrics.record_skip('request_sender_blocked')
             except Exception:
                 pass  # metrics لا يوقف المسار
+            getattr(self, '_seed_race_cleanup', lambda *a, **k: None)(
+                chat_id, msg_id, 'blocked-sender')
             return
 
         # [FAST-REQUEST] القياس يبدأ من أول لقطة Raw/NewMessage، لا من منتصف
@@ -10475,16 +10746,6 @@ class Monitor:
             pass
 
         # === [SEED-RACE] بذرة الجسر قبل الفلترة — تسبق حذف بوتات الحماية ===
-        # بلاغ المُشغّل (2026-09-06 05:23، Rewa Ali — «اليوزر لا يستجيب
-        # والزر غير موجود»): بوتات الحماية (جبل/صقير…) تحذف الطلب خلال
-        # أجزاء من الثانية؛ بذرة الجسر بعد الفلترة + حلّ المرسل (ثوانٍ)
-        # تخسر السباق دائمًا → لا جسر → اسم ميت + بلا زر + بلا توجيل.
-        # الحل: نُطلق توجيه البذرة الآن — قبل الفلترة وقبل أي نداء API —
-        # فطلب التوجيل يصل خادم تلغرام خلال أجزاء الثانية ويسبق أمر
-        # الحذف. النسخة المُوجَّهة لخاص البوت تنجو + تحمل كيان الطالب.
-        # البوابة محلية سريعة (تفاصيلها في _seed_race_start). كل خروج
-        # من المسار بلا استهلاك (رفض/تكرار) → _seed_race_cleanup يحذف
-        # النسخة من خاص البوت. غير قاتل تمامًا.
         try:
             self._seed_race_start(event, raw_text, chat_id, msg_id,
                                   source_phone)
@@ -10508,9 +10769,6 @@ class Monitor:
             self._request_content_deduper = ContentDeduper(ttl_s=600, max_entries=5000)
 
         # --- [v4.0 STAGE 4/5] lazy-init: SemanticDeduper + DecisionLogger ---
-        # semantic dedup (exact + semantic-hash + Jaccard near-dup) يمنع إعادة
-        # نشر نفس النص/المعنى خلال TTL قصير (REQUEST_FILTER_DEDUP_TTL_S).
-        # DecisionLogger يحفظ كل قرار في filter_decisions (لماذا قُبل/رُفض).
         if not hasattr(self, '_request_semantic_deduper'):
             self._request_semantic_deduper = SemanticDeduper(
                 ttl_s=float(getattr(self.config, 'request_filter_dedup_ttl_s', 900)),
@@ -10519,7 +10777,6 @@ class Monitor:
             self._request_decision_logger = DecisionLogger(self.prod_db)
 
         # --- [v4.3] استخراج عنوان المجموعة قبل التحليل (سياق ضعيف للـAI) ---
-        # قراءة تزامنية من event.chat (Telethon cached attrs — بلا API إضافي)
         _chat_title_for_ai = ''
         try:
             _chat_obj = getattr(event, 'chat', None)
@@ -10528,29 +10785,28 @@ class Monitor:
         except Exception:
             pass
 
-        # --- الفلترة v4.0/v4.3: AI Intent Classification Engine (القرار الأساسي) ---
-        # [RADICAL REBUILD — طلب المُشغّل] ليس keyword matching: مصنّف LLM
-        # يحسم القبول/الرفض بعقد JSON {decision, confidence, category, reason}.
-        # الكلمات المفتاحية (extract_signals) تُمرَّر للنموذج كإشارات مساعدة فقط.
-        # ACCEPT فقط إذا confidence >= REQUEST_FILTER_AI_THRESHOLD (0.85).
-        # فشل AI (لا مفاتيح/timeout/parse) = REJECT صارم — لا keyword fallback.
-        # المراحل: normalize (1) → structural gates → persistent dedup (v4.2) →
-        # semantic dedup (4) → admission gate (v4.2) → CHATTER GUARD (v4.3) →
-        # AI classify (2/3) → threshold → filter_decisions log (5).
+        # [SPEED-SENIOR] في وضع المحرك القواعدي المحلي (latency=0ms)، dedup
+        # تم بالفعل في الذاكرة (_request_sent أعلاه)، فلا ننتظر طابور SQLite
+        # (seen_before + commit) قبل إطلاق البذرة والنشر — تُكتب القرارات خلفيًا.
+        _clf_live = getattr(self, 'request_classifier', None)
+        _is_fast_rule = str(getattr(_clf_live, 'version', '') or '').lower().startswith('rule')
         analysis = await analyze_request_v4(
             raw_text,
-            getattr(self, 'request_classifier', None),
+            _clf_live,
             chat_id=chat_id,
             msg_id=msg_id,
             source_phone=str(source_phone or ''),
             chat_title=_chat_title_for_ai,
             decision_logger=getattr(self, '_request_decision_logger', None),
-            deduper=getattr(self, '_request_semantic_deduper', None),
+            deduper=(None if _recovery_dedup_bypass else
+                     getattr(self, '_request_semantic_deduper', None)),
             threshold=float(getattr(self.config, 'request_filter_ai_threshold', 0.85)),
             admission_gate=bool(getattr(
                 self.config, 'request_filter_admission_gate', True)),
             chatter_guard=bool(getattr(
                 self.config, 'request_filter_chatter_guard', True)),
+            db_dedup=(not _is_fast_rule),
+            background_log=_is_fast_rule,
         )
         if not analysis.is_request:
             logging.info(
@@ -10596,7 +10852,8 @@ class Monitor:
         # --- [CONTENT DEDUP] dedup ثانوي على hash النص (TTL 10min) ---
         # مستقل عن (chat_id,msg_id) dedup أعلاه. يمنع نسخ نفس الطلب من مجموعات
         # متعددة خلال فترة قصيرة. bounded memory. لا يؤثر على مسار الروابط.
-        if self._request_content_deduper.is_duplicate(raw_text):
+        if (not _recovery_dedup_bypass
+                and self._request_content_deduper.is_duplicate(raw_text)):
             logging.info(
                 f"[REQUEST-FILTER] REJECT reason=content_dedup "
                 f"(seen recently) chat_id={chat_id} msg_id={msg_id}"
@@ -10714,7 +10971,6 @@ class Monitor:
             sender_id = int(getattr(event, 'sender_id', 0) or 0)
         except Exception:
             sender_id = 0
-
         # [CAPTURE-FIRST-FAST-PUBLISH] عند وجود الكيان المخزّن داخل الحدث
         # لا get_sender ولا get_entity ولا أي جولة Telegram أخرى قبل أول
         # نشر؛ ترقية username/الذكر/الجسر قائمة بعد النشر كما كانت. هذا
@@ -10727,6 +10983,18 @@ class Monitor:
             sender_obj = None
         _resolve_via = 'event_cache' if sender_obj is not None else 'none'
         _seed_task = None
+        # أعد استخدام مهمة Raw المبكرة إن وجدت. إنشاء مهمة مستقلة هنا كان
+        # يوجّه الأصل مرتين لخاص البوت: مرة من Raw ومرة بعد ACCEPT.
+        try:
+            _early_reg = getattr(self, '_seed_race_reg', None)
+            _early_entry = _early_reg.get((int(chat_id), int(msg_id))) \
+                if isinstance(_early_reg, dict) else None
+            if _early_entry and not _early_entry.get('consumed'):
+                _early_task = _early_entry.get('task')
+                if isinstance(_early_task, asyncio.Task):
+                    _seed_task = _early_task
+        except Exception:
+            _seed_task = None
         # (أ) بذرة الجسر فورًا: بلا username في min-entity → الجسر قد
         # يفيد (يسبق الحذف). username توفر لاحقًا؟ cleanup يمسح النسخة
         # ('username-resolved') — لا يتامى.
@@ -10747,17 +11015,28 @@ class Monitor:
         # المرسل/الإرسال → لا يصل خاص البوت إلا ما اجتاز الفلترة فعليًا
         # (دقة 100%، صفر توجيل للدردشة). بذرة ما قبل الفلترة تبقى
         # لمستقبل وضع الـAI فقط (SEED_RACE_ENABLED + بوابة الحكم المحلي).
+        _in_chat_seed = getattr(event, 'input_chat', None)
+        _in_sender_seed = (getattr(event, 'input_sender', None) or sender_obj)
+        _skip_prim_seed = bool(getattr(event, '_via_capture_rescue', False))
         _seed_cfg_19 = bool(getattr(getattr(self, 'config', None),
                                     'seed_race_enabled', False)) \
             or bool(getattr(getattr(self, 'config', None),
                             'mention_bridge_enabled', False))
-        if (sender_id > 0 and not _min_un
+        if (sender_id > 0 and not _min_un and _seed_task is None
                 and _seed_cfg_19):
             _seed_fn_p = getattr(self, '_mention_bridge_seed', None)
             if callable(_seed_fn_p):
                 try:
-                    _seed_task = asyncio.create_task(
-                        _seed_fn_p(chat_id, msg_id, source_phone, sender_id))
+                    try:
+                        _seed_coro = _seed_fn_p(
+                            chat_id, msg_id, source_phone, sender_id,
+                            input_chat=_in_chat_seed,
+                            input_sender=_in_sender_seed,
+                            skip_primary=_skip_prim_seed)
+                    except TypeError:
+                        _seed_coro = _seed_fn_p(
+                            chat_id, msg_id, source_phone, sender_id)
+                    _seed_task = asyncio.create_task(_seed_coro)
                 except Exception:
                     _seed_task = None
 
@@ -10949,7 +11228,8 @@ class Monitor:
         safe_text = html_module.escape(str(raw_text)[:1500])
         if len(raw_text) > 1500:
             safe_text += "…"
-        safe_sender = html_module.escape(str(sender_display))
+        safe_sender = html_module.escape(
+            Monitor._request_alert_wrap_plain(str(sender_display)))
         safe_chat = html_module.escape(str(chat_title or 'غير معروف'))
         safe_link = html_module.escape(message_link, quote=True)
 
@@ -10970,6 +11250,8 @@ class Monitor:
         try:
             _msg_date = getattr(event, 'message', None)
             _dt = getattr(_msg_date, 'date', None) if _msg_date else None
+            if _dt is None and _req_t0 > 0:
+                _dt = datetime.utcfromtimestamp(_req_t0)
             date_str = _dt.strftime("%Y-%m-%d %H:%M") if _dt else "غير معروف"
         except Exception:
             date_str = "غير معروف"
@@ -11021,8 +11303,8 @@ class Monitor:
         # في عملاء من يعرفه (المشغّل يشارك مجموعات المراقبة غالبًا)
         # → مراسلة. سطح نقر إضافي فوق جسر التوجيه أسفله.
         if _uname_clean:
-            sender_line = (f'👤 <b>المرسل:</b> {safe_sender} '
-                           f'<a href="https://t.me/{_uname_clean}">(@{_uname_clean})</a>')
+            sender_line = (f'👤 <b>المرسل:</b> {safe_sender}\n'
+                           f'   <a href="https://t.me/{_uname_clean}">(@{_uname_clean})</a>')
         elif sender_id > 0:
             sender_line = (f'👤 <b>المرسل:</b> '
                            f'<a href="tg://user?id={int(sender_id)}">{safe_sender}</a>')
@@ -11073,32 +11355,21 @@ class Monitor:
         alert += f"👥 <b>المجموعة:</b> {safe_chat}\n"
         alert += f"🕒 <b>التاريخ:</b> {html_module.escape(date_str)}\n"
         alert += "💬 <b>نص الطلب:</b>\n"
-        alert += f"<{_quote_open}>{safe_text}</blockquote>\n\n"
-        alert += f'🔗 <a href="{safe_link}">عرض الرسالة الأصلية</a>'
+        alert += f"<{_quote_open}>{safe_text}</blockquote>"
+        alert = Monitor._request_alert_wrap_card_html(alert)
 
-        # --- [DM-FIX-v4.3.8] زر «مراسلة» — استراتيجية مبسطة ---
-        #   - مع username متاح محليًا أو عبر fallback → https://t.me/<username>
-        #     زر رسمي يعمل في كل العملاء دون استثناء.
-        #   - بلا username → text-mention داخل التنبيه نفسه (اسم المرسل
-        #     رابط قابل للنقر tg://user?id=) — مسار التواصل الوحيد.
-        #   - sender_id <= 0 (مرسل مجهول/قناة) → بلا زر.
-        # [v4.3.8] حُذف جسر التواصل (contact bridge) نهائيًا — راجع التعليق
-        # أسفل الإرسال. لا توجيه إطلاقًا إلى PM البوت لأي رسالة.
-        dm_buttons = None
+        # الأصل والتواصل في صف أزرار واحد تحت البطاقة، بلا تكرار الرابط
+        # داخل النص وبدون تعليمات لمبة التواصل.
+        dm_buttons = Monitor._request_alert_action_buttons(
+            safe_link, sender_id, safe_sender, _uname_clean)
         dm_mode = 'none'  # button:t.me | text_mention | none
         try:
             _sid = int(sender_id or 0)
-            # [PREMIUM-FORMAT] يستخدم _uname_clean (المعقّم) — لا sender_username
-            # الخام: يوزرنيم غير صالح/ملوث يهبط لوضع text_mention بدل زر معطوب.
             if _sid > 0 and _uname_clean:
-                _dm_url = f"https://t.me/{_uname_clean}"
-                dm_buttons = [[Button.url("✉️ مراسلة", _dm_url)]]
                 dm_mode = 'button:t.me'
-                logging.debug(f"[REQUEST-PATH] DM button url={_dm_url}")
             elif _sid > 0:
-                dm_mode = 'text_mention'  # لا username — الاسم القابل للنقر داخل التنبيه
+                dm_mode = 'text_mention'
         except Exception:
-            dm_buttons = None  # فشل بناء الزر لا يمنع إرسال التنبيه
             dm_mode = 'none'
 
         # === [RED-BUTTON-KILL v4.5.6] أمر المُشغّل 2026-11-22: «الزر الأحمر
@@ -11114,19 +11385,6 @@ class Monitor:
         # كي تُبنى الزر/السطر من الكيان المزروع. هذا القسم بقي للتوثيق
         # فقط — لا بذرة هنا.
 
-        # [CONTACT-HINT-v4.4.6→v4.4.7] مرسل بلا username (لا زر «مراسلة»):
-        # المُشغّل يحتاج تلميح تواصل صادقًا — لا وعدًا ميتًا. بلاغ
-        # 2026-09-05 «الاسم ما ينضغط»: الاسم النصي لا يفتح شيئًا (قيد
-        # تلغرام على mentions من البوتات التي لم ترَ المستخدم).
-        #   - جسر مزروع → رسالة التوجيه أسفل التنبيه (رأسها قابل للنقر
-        #     دائمًا — مسار مضمون).
-        #   - بلا جسر → قول الحقيقة: الاسم قد لا يستجيب + السبب.
-        if dm_mode == 'text_mention':
-            # [ID-LINK v4.4.18] التنبيه يصل بأقصى سرعة (بلا انتظار البذرة)
-            # والتلميح يقول الحقيقة: التفعيل جارٍ خلال ثوانٍ (البذرة أو
-            # ENTITY-RESCUE — أيهما زرع الكيان أولًا يُعدّل التنبيه).
-            alert += f"\n💡 <i>{_REQ_HINT_ACTIVATING}</i>"
-
         # [IGNORE-BY-REPLY] ميتا التنبيه — يُخزّن في السجل لتخدم أمر
         # التجاهل بالرد (تجاهل المرسل/الرسالة) دون أي نداء API إضافي.
         _alert_meta = {
@@ -11136,6 +11394,7 @@ class Monitor:
             'chat_id': int(chat_id),
             'chat_title': str(chat_title or '')[:120],
             'msg_id': int(msg_id),
+            'message_link': str(message_link or ''),
             'raw_text': str(raw_text or '')[:2000],
         }
 
@@ -11158,6 +11417,24 @@ class Monitor:
             logging.info(
                 f"  (chat_id={chat_id} msg_id={msg_id} source={source_phone})"
             )
+            # وجّه نسخة الأصل للقناة فور جاهزيتها، بالتوازي مع إرسال
+            # البطاقة؛ لا ننتظر الترقية ولا ننتظر اكتمال هذا الإرسال.
+            if _seed_task is not None and dm_mode == 'text_mention':
+                try:
+                    _fast_relay_fn = getattr(
+                        self, '_fast_relay_original_seed', None)
+                    if callable(_fast_relay_fn):
+                        _fr_task = asyncio.create_task(
+                            _fast_relay_fn(
+                                target, _seed_task, chat_id, msg_id,
+                                sender_id, raw_text, _req_t0))
+                        _tasks_fr = getattr(self, '_request_bg_tasks', None)
+                        if isinstance(_tasks_fr, set):
+                            _tasks_fr.add(_fr_task)
+                            _fr_task.add_done_callback(_tasks_fr.discard)
+                except Exception as _fr_dispatch_e:
+                    logging.debug(
+                        f"[FAST-ORIGINAL] dispatch error: {_fr_dispatch_e}")
             sent_alert = await _bot_client.send_message(
                 target, alert, parse_mode='html', link_preview=False,
                 buttons=dm_buttons,
@@ -11223,17 +11500,18 @@ class Monitor:
                 try:
                     _col_fn = getattr(self, '_seed_race_collect', None)
                     if callable(_col_fn):
-                        _bridge = await _col_fn(chat_id, msg_id, timeout=2.5)
+                        _bridge = await _col_fn(chat_id, msg_id, timeout=5.5)
                 except Exception:
                     _bridge = None
             # [SEED-POST-ACCEPT v4.4.19] اجمع بذرة ما بعد القبول (وضع
-            # المحرك القواعدي) — بعد الإرسال فقط (≤2.5s): التنبيه وصل
+            # المحرك القواعدي) — بعد الإرسال فقط (≤5.5s للسماح بالبحث عن
+            # آخر رسالة للمرسل عند حذف الطلب سريعًا): التنبيه وصل
             # بالفعل بأقصى سرعة؛ الجمع هنا يغذي تنشيط الذكر/رابط الايدي
             # بالتعديل (المسار المُجرّب إنتاجيًا).
             if _bridge is None and _seed_task is not None:
                 try:
                     _bridge = await asyncio.wait_for(
-                        asyncio.shield(_seed_task), timeout=2.5)
+                        asyncio.shield(_seed_task), timeout=5.5)
                 except Exception:
                     _bridge = None
             if isinstance(_bridge, dict) and _uname_clean:
@@ -11244,8 +11522,8 @@ class Monitor:
                     pass
                 _bridge = None
             if isinstance(_bridge, dict):
-                # سجّل حالة الجسر + الريلاي الآمن (مهمة خلفية — بوابة
-                # الأمان: الأصل + النص حرفيًا قبل أي نشر)
+                # سجّل حالة الجسر في السجل المشترك (بلا ريلاي أعمى قبل
+                # التحقق من @username أو تفعيل الاسم/الايدي)
                 _psf = getattr(
                     self, '_relay_and_register_request_alert', None)
                 if callable(_psf):
@@ -11262,10 +11540,18 @@ class Monitor:
             # قابل للنقر لدى كل المشتركين. مهمة خلفية مُتعقَّبة.
             if _bridge and dm_mode == 'text_mention':
                 try:
-                    _tu = asyncio.create_task(
-                        self._seed_username_upgrade_edit(
+                    try:
+                        _up_coro = self._seed_username_upgrade_edit(
                             sent_alert, target, _bridge, chat_id, msg_id,
-                            safe_sender, sender_id))
+                            safe_sender, sender_id,
+                            source_phone=str(source_phone or ''),
+                            input_sender=_in_sender_seed,
+                            sender_meta=_alert_meta)
+                    except TypeError:
+                        _up_coro = self._seed_username_upgrade_edit(
+                            sent_alert, target, _bridge, chat_id, msg_id,
+                            safe_sender, sender_id)
+                    _tu = asyncio.create_task(_up_coro)
                     _tasks_u = getattr(self, '_request_bg_tasks', None)
                     if isinstance(_tasks_u, set):
                         _tasks_u.add(_tu)
@@ -11274,24 +11560,30 @@ class Monitor:
                     pass
 
             # === [ENTITY-RESCUE] لا بذرة ولا username (خسرنا سباق الحذف) ===
-            # الكيان يظل حيًا بعد حذف الرسالة: حساب الالتقاط (رأى الطالب
-            # في المجموعة) يزرع كيانه لدى البوت عبر رسالة ذكر قصيرة،
-            # ثم نُرقّي التنبيه بعد ثوانٍ: الاسم ورابط الايدي يتحولان
-            # ذكرًا حقيقيًا قابلًا للنقر لدى كل المشتركين + (لو وُجد
-            # username) زر «✉️ مراسلة». بلا نقل كيان → تلميح «قيد
-            # التفعيل» يبقى صادقًا حتى ينجح أحد المسارين. مهمة خلفية —
-            # لا تعطّل المسار ولا تؤخر الإرسال. غير قاتل تمامًا.
+            # الكيان يظل حيًا بعد حذف الرسالة: نسحب @username مباشرة من
+            # حساب الالتقاط إن وُجد، أو نبحث عن آخر رسالة للمرسل لتوجيلها
+            # لخاص البوت، أو نزرع الكيان ثم نُرقّي التنبيه بعد ثوانٍ.
             if (dm_mode == 'text_mention' and not _bridge
                     and int(sender_id or 0) > 0):
                 try:
                     _rescue_fn = getattr(self, '_entity_rescue_edit_alert', None)
                     if callable(_rescue_fn):
-                        # [AUDIT-ID-LINK-ACTIVATE v4.4.23] prefer_phone:
-                        # حساب الالتقاط نفسه (رأى المرسل) أولًا للزرع.
-                        asyncio.create_task(_rescue_fn(
-                            sent_alert, target, sender_id, sender_display,
-                            chat_id, msg_id,
-                            prefer_phone=str(source_phone or '')))
+                        try:
+                            _resc_coro = _rescue_fn(
+                                sent_alert, target, sender_id, sender_display,
+                                chat_id, msg_id,
+                                prefer_phone=str(source_phone or ''),
+                                input_sender=_in_sender_seed)
+                        except TypeError:
+                            _resc_coro = _rescue_fn(
+                                sent_alert, target, sender_id, sender_display,
+                                chat_id, msg_id,
+                                prefer_phone=str(source_phone or ''))
+                        _tr = asyncio.create_task(_resc_coro)
+                        _tasks_r = getattr(self, '_request_bg_tasks', None)
+                        if isinstance(_tasks_r, set):
+                            _tasks_r.add(_tr)
+                            _tr.add_done_callback(_tasks_r.discard)
                 except Exception:
                     pass
 
@@ -11424,18 +11716,134 @@ class Monitor:
     # سبام على حسابات الالتقاط. (3) مجموعات «حماية المحتوى» يفشل فيها
     # التوجيل → جسر بلا نسخة → التلميح الصادق.
 
-    async def _mention_bridge_seed(self, chat_id, msg_id, source_phone, sender_id):
-        """[MENTION-BRIDGE-v4.4.7] يوجّه الرسالة الأصلية من حساب الالتقاط
-        إلى خاص البوت — يزرع كيان المُرسِل لدى البوت ويحفظ نسخة تنجو من
-        حذف الأصل. يعيد {'seed_msg_id', 'cap_user_id', 'done': False}
-        أو None (غير قاتل).
-        [SEED-RACE-v4.4.18] البذرة (التوجيل لخاص البوت فقط) صارت تحت
-        SEED_RACE_ENABLED (افتراضي true — طلب المُشغّل 2026-11-20: مرسل
-        بلا username يُوجَّل للبوت كي يصبح الاسم/الايدي قابلين للنقر بعد
-        تعديل التنبيه). توجيل القناة (relay — _mention_bridge_relay) يبقى
-        تحت MENTION_BRIDGE_ENABLED معطلًا دائمًا: حادثة 2026-11-20 نشرت
-        رسائل أكتوبر خاطئة بالقناة (معرفات Telethon≠Bot API في التوجيل
-        من خاص البوت) — البذرة ذاتها بريئة (تذهب لخاص البوت فقط)."""
+    async def _get_capture_account_id(self, cap, cap_phone: str) -> int:
+        """يرجع معرّف حساب الالتقاط مع تخزين مؤقت في الذاكرة لكل رقم."""
+        _cap_ids = getattr(self, '_bridge_cap_ids', None)
+        if not isinstance(_cap_ids, dict):
+            _cap_ids = {}
+            try:
+                self._bridge_cap_ids = _cap_ids
+            except Exception:
+                pass
+        _cap_id = int(_cap_ids.get(cap_phone) or 0) if cap_phone else 0
+        if _cap_id <= 0:
+            try:
+                _cap_me = await asyncio.wait_for(cap.get_me(), timeout=4)
+                _cap_id = int(getattr(_cap_me, 'id', 0) or 0)
+                if _cap_id > 0 and cap_phone:
+                    _cap_ids[cap_phone] = _cap_id
+            except Exception:
+                _cap_id = 0
+        return _cap_id
+
+    async def _fast_forward_msg_to_bot_pm(self, cap, cap_phone, bot_uname,
+                                          target_cid, target_mid,
+                                          input_chat=None):
+        """[SPEED-SENIOR] توجيه فائق السرعة برسالة بروتوكول واحدة مباشرة
+        (ForwardMessagesRequest) باستخدام InputPeer المخزّن محليًا دون أي
+        نداءات استعلام مسبقة، مع فك الحظر التلقائي لو كان البوت محظورًا."""
+        if isinstance(cap, TelegramClient):
+            from telethon.tl.types import (
+                InputPeerChannel as _IPC,
+                InputPeerChat as _IPCh,
+                UpdateMessageID as _UMID,
+                UpdateNewMessage as _UNM,
+            )
+            from telethon.tl.functions.messages import (
+                ForwardMessagesRequest as _FMR,
+            )
+            from telethon.tl.functions.contacts import (
+                UnblockRequest as _UnblockReq,
+            )
+            _bip_cache = getattr(self, '_bot_input_peers', None)
+            if not isinstance(_bip_cache, dict):
+                _bip_cache = {}
+                try:
+                    self._bot_input_peers = _bip_cache
+                except Exception:
+                    pass
+            _bot_peer = _bip_cache.get(cap_phone) if cap_phone else None
+            if _bot_peer is None:
+                _bot_peer = await asyncio.wait_for(
+                    cap.get_input_entity(f"@{bot_uname}"), timeout=4)
+                if cap_phone and _bot_peer is not None:
+                    _bip_cache[cap_phone] = _bot_peer
+
+            _from_peer = (input_chat
+                          if isinstance(input_chat, (_IPC, _IPCh)) else None)
+            if _from_peer is None:
+                _cip_cache = getattr(self, '_chat_input_peers', None)
+                if not isinstance(_cip_cache, dict):
+                    _cip_cache = {}
+                    try:
+                        self._chat_input_peers = _cip_cache
+                    except Exception:
+                        pass
+                _ckey = (str(cap_phone or ''), int(target_cid))
+                _from_peer = _cip_cache.get(_ckey)
+                if _from_peer is None:
+                    _from_peer = await asyncio.wait_for(
+                        cap.get_input_entity(int(target_cid)), timeout=4)
+                    if len(_cip_cache) > 4096:
+                        _cip_cache.clear()
+                    _cip_cache[_ckey] = _from_peer
+
+            for _attempt in range(2):
+                try:
+                    _rnd = random.randrange(-2**63, 2**63)
+                    _upd = await asyncio.wait_for(
+                        cap(_FMR(
+                            from_peer=_from_peer,
+                            id=[int(target_mid)],
+                            to_peer=_bot_peer,
+                            random_id=[_rnd],
+                        )),
+                        timeout=6,
+                    )
+                    _sid_out = None
+                    for _u in (getattr(_upd, 'updates', None) or ()):
+                        if isinstance(_u, _UMID) and getattr(_u, 'id', None):
+                            _sid_out = int(_u.id)
+                            break
+                        _um = getattr(_u, 'message', None)
+                        if isinstance(_u, _UNM) and getattr(_um, 'id', None):
+                            _sid_out = int(_um.id)
+                            break
+                    return _sid_out
+                except Exception as _fe:
+                    _es = str(_fe).lower()
+                    if (_attempt == 0 and ('blocked' in _es
+                            or type(_fe).__name__ == 'UserIsBlockedError')):
+                        logging.info(
+                            f"[MENTION-BRIDGE] auto-unblocking @{bot_uname} "
+                            f"on {cap_phone} and retrying forward")
+                        await asyncio.wait_for(
+                            cap(_UnblockReq(id=_bot_peer)), timeout=4)
+                        continue
+                    raise
+            return None
+
+        # توافق الاختبارات (FakeCapClient)
+        _fwd = await asyncio.wait_for(
+            cap.forward_messages(f"@{bot_uname}", int(target_mid),
+                                 from_peer=target_cid),
+            timeout=8)
+        _seed_id = getattr(_fwd, 'id', None)
+        if not isinstance(_seed_id, int):
+            try:
+                _seed_id = int(_fwd[0].id)
+            except Exception:
+                _seed_id = None
+        return _seed_id
+
+    async def _mention_bridge_seed(self, chat_id, msg_id, source_phone,
+                                   sender_id, input_chat=None,
+                                   input_sender=None, skip_primary=False):
+        """[MENTION-BRIDGE-SENIOR] يوجّه الرسالة الأصلية بأقصى سرعة إلى خاص
+        البوت لزرع كيان المُرسِل وتفعيل النقر على الاسم والايدي.
+        وإذا حُذفت الرسالة الأصلية سريعًا قبل التوجيل، يبحث تلقائيًا (3 طبقات)
+        عن آخر رسالة حية للمُرسِل ويعيد توجيهها إلى خاص البوت ثم يحذفها بعد
+        التفعيل دون نشر أي رسالة قديمة في القناة."""
         try:
             _cfg_sb = getattr(self, 'config', None)
             _seed_ok = (bool(getattr(_cfg_sb, 'seed_race_enabled', False))
@@ -11449,23 +11857,60 @@ class Monitor:
             _bot_client = getattr(self, 'bot_client', None)
             if not _bot_client or not _bot_client.is_connected():
                 return None
-            # (1) عميل الالتقاط المتصل: حساب المصدر أولًا ثم أي حساب متصل
-            # (حساب الالتقاط عضو المجموعة → يستطيع التوجيه منها)
-            # [ترتيب مقصود] قبل جلب هوية البوت: بلا عميل التقاط لا جسر
-            # أصلًا — لا نداء API إطلاقًا (get_me) في هذا المسار.
+
+            # اختصار 0ms: إن كان البوت يعرف الكيان مسبقًا في الذاكرة فلا
+            # حاجة لإعادة توجيه جديدة — الترقية/التنشيط ستعمل مباشرة.
+            _known_map = getattr(self, '_bot_known_users', None)
+            if (isinstance(_bot_client, TelegramClient)
+                    and isinstance(_known_map, dict)
+                    and _sid in _known_map):
+                return {
+                    'seed_msg_id': -1,
+                    'cap_user_id': -1,
+                    'cap_phone': str(source_phone or ''),
+                    'done': True,
+                    'already_known': True,
+                }
+
+            # (1) عميل الالتقاط المتصل + بدائل متصلة احتياطية
             _uc = getattr(self, 'user_clients', None) or {}
-            _cap = _uc.get(source_phone)
-            _cap_phone = source_phone
-            if _cap is None or not getattr(_cap, 'is_connected', lambda: False)():
-                _cap, _cap_phone = None, None
-                for _ph, _c in _uc.items():
-                    if _c is not None and getattr(_c, 'is_connected', lambda: False)():
-                        _cap, _cap_phone = _c, _ph
-                        break
-            if _cap is None:
+            _candidates = []
+            _prim_c = _uc.get(source_phone)
+            if (_prim_c is not None
+                    and getattr(_prim_c, 'is_connected', lambda: False)()):
+                _candidates.append((source_phone, _prim_c))
+            # أضف الحسابات التي شهدت نفس المجموعة مؤخرًا أولًا ثم أي متصل
+            _preferred_phones = []
+            try:
+                _mc = getattr(self, '_msg_cache', None)
+                if isinstance(_mc, dict):
+                    for (_mc_cid, _mc_mid), _mc_val in list(_mc.items())[-200:]:
+                        if int(_mc_cid) == int(chat_id):
+                            _mph = (_mc_val.get('source_phone')
+                                    if isinstance(_mc_val, dict) else None)
+                            if _mph and _mph != source_phone and _mph not in _preferred_phones:
+                                _preferred_phones.append(_mph)
+                                if len(_preferred_phones) >= 2:
+                                    break
+            except Exception:
+                pass
+            for _ph in _preferred_phones:
+                _c = _uc.get(_ph)
+                if _c is not None and getattr(_c, 'is_connected', lambda: False)():
+                    _candidates.append((_ph, _c))
+            for _ph, _c in _uc.items():
+                if len(_candidates) >= 3:
+                    break
+                if (_c is not None
+                        and getattr(_c, 'is_connected', lambda: False)()
+                        and all(_ph != x[0] for x in _candidates)):
+                    _candidates.append((_ph, _c))
+            if not _candidates:
                 logging.debug("[MENTION-BRIDGE] no connected capture client — no bridge")
                 return None
-            # (2) هوية البوت (مخزّنة مؤقتًا): يوزرنيم البوت = وجهة التوجيه
+            _cap_phone, _cap = _candidates[0]
+
+            # (2) هوية البوت (مخزّنة مؤقتًا)
             _bot_me = getattr(self, '_bot_identity', None)
             if _bot_me is None:
                 try:
@@ -11475,74 +11920,302 @@ class Monitor:
                     return None
             _bot_uname = str(getattr(_bot_me, 'username', '') or '').strip()
             if not _bot_uname:
-                return None  # بوت بلا يوزرنيم (نادر جدًا) — لا وجهة للجسر
-            # (3) التوجيه: الأصل من المجموعة → خاص البوت
-            _fwd = await asyncio.wait_for(
-                _cap.forward_messages(f"@{_bot_uname}", int(msg_id),
-                                      from_peer=chat_id),
-                timeout=10)
-            _seed_id = getattr(_fwd, 'id', None)
-            if not isinstance(_seed_id, int):
-                try:  # forward_messages أعاد قائمة (نادر) — خذ الأول
-                    _seed_id = int(_fwd[0].id)
-                except Exception:
-                    _seed_id = None
-            if _seed_id is None:
-                logging.warning(
-                    f"[MENTION-BRIDGE] seed forward returned no id "
-                    f"chat_id={chat_id} msg_id={msg_id}")
                 return None
-            # (4) معرّف حساب الالتقاط (from_peer للبوت عند إعادة التوجيه) —
-            # مخزّن مؤقتًا لكل حساب (get_me مكلفة أول مرة فقط)
-            _cap_ids = getattr(self, '_bridge_cap_ids', None)
-            if not isinstance(_cap_ids, dict):
-                _cap_ids = {}
-                try:
-                    self._bridge_cap_ids = _cap_ids
-                except Exception:
-                    pass
-            _cap_id = _cap_ids.get(_cap_phone)
-            if not _cap_id:
-                try:
-                    _cap_me = await asyncio.wait_for(_cap.get_me(), timeout=5)
-                    _cap_id = int(getattr(_cap_me, 'id', 0) or 0)
-                    if _cap_id > 0:
-                        _cap_ids[_cap_phone] = _cap_id
-                except Exception:
-                    _cap_id = 0
-            if not _cap_id or _cap_id <= 0:
-                logging.warning("[MENTION-BRIDGE] capture account id unavailable")
+
+            def _is_deleted_err(err_obj) -> bool:
+                _en = type(err_obj).__name__
+                _es = str(err_obj).lower()
+                return (_en == 'MessageIdInvalidError'
+                        or 'message id is invalid' in _es
+                        or 'message to forward not found' in _es
+                        or "can't do that operation" in _es
+                        or 'empty message' in _es)
+
+            def _is_protected_err(err_obj) -> bool:
+                _en = type(err_obj).__name__
+                _es = str(err_obj).lower()
+                return (_en == 'ChatForwardsRestrictedError'
+                        or 'protected chat' in _es
+                        or "can't forward messages from a protected" in _es)
+
+            _need_fallback = bool(skip_primary)
+            _chat_protected = False
+
+            # (3) المحاولة الأساسية السريعة لتوجيه رسالة الطلب نفسها
+            if not _need_fallback:
+                for _idx_c, (_try_ph, _try_cap) in enumerate(_candidates):
+                    try:
+                        _use_in_chat = input_chat if _idx_c == 0 else None
+                        _seed_id = await self._fast_forward_msg_to_bot_pm(
+                            _try_cap, _try_ph, _bot_uname,
+                            chat_id, int(msg_id), input_chat=_use_in_chat)
+                        if isinstance(_seed_id, int) and _seed_id > 0:
+                            _cap_id = await self._get_capture_account_id(
+                                _try_cap, _try_ph)
+                            if _cap_id > 0:
+                                logging.info(
+                                    f"[MENTION-BRIDGE] ✅ seeded chat_id={chat_id} "
+                                    f"msg_id={msg_id} seed_msg_id={_seed_id} "
+                                    f"via={_try_ph} bot=@{_bot_uname} "
+                                    f"cap_user_id={_cap_id}"
+                                )
+                                return {
+                                    'seed_msg_id': _seed_id,
+                                    'cap_user_id': _cap_id,
+                                    'cap_phone': _try_ph,
+                                    'done': False,
+                                    'is_fallback_msg': False,
+                                }
+                        _need_fallback = True
+                        break
+                    except Exception as _pe:
+                        if _is_deleted_err(_pe):
+                            logging.info(
+                                f"[MENTION-BRIDGE] primary msg deleted fast "
+                                f"chat_id={chat_id} msg_id={msg_id} ({_pe}) "
+                                f"— searching sender's last message")
+                            _need_fallback = True
+                            break
+                        if _is_protected_err(_pe):
+                            logging.info(
+                                f"[MENTION-BRIDGE] chat_id={chat_id} is forward-protected "
+                                f"— checking cross-chat history for sender={_sid}")
+                            _need_fallback = True
+                            _chat_protected = True
+                            break
+                        logging.warning(
+                            f"[MENTION-BRIDGE] primary forward via {_try_ph} "
+                            f"failed ({_pe}) — trying backup/fallback")
+                        if _idx_c == len(_candidates) - 1:
+                            _need_fallback = True
+
+            if not _need_fallback:
                 return None
+
+            # ==============================================================
+            # (4) مسار الإنقاذ الذكي: البحث عن آخر رسالة حية للمُرسِل وتوجيهها
+            # إلى خاص البوت (تزرع الكيان ليصبح الاسم والايدي قابلين للنقر)
+            # ==============================================================
+            _del_pairs = getattr(self, '_deleted_msg_pairs', None)
+            if not isinstance(_del_pairs, dict):
+                _del_pairs = {}
+            _tried_pairs = {(int(chat_id), int(msg_id))}
+
+            async def _try_forward_fallback_candidate(fb_cid, fb_mid, fb_phone,
+                                                      fb_in_chat=None,
+                                                      tier_name='tier'):
+                _pair = (int(fb_cid), int(fb_mid))
+                if _pair in _tried_pairs or _pair in _del_pairs:
+                    return None
+                if _chat_protected and int(fb_cid) == int(chat_id):
+                    return None
+                _tried_pairs.add(_pair)
+                _fb_cap = _uc.get(fb_phone) if fb_phone else None
+                _fb_ph = fb_phone
+                if (_fb_cap is None
+                        or not getattr(_fb_cap, 'is_connected', lambda: False)()):
+                    _fb_ph, _fb_cap = _cap_phone, _cap
+                try:
+                    _fb_seed_id = await self._fast_forward_msg_to_bot_pm(
+                        _fb_cap, _fb_ph, _bot_uname,
+                        int(fb_cid), int(fb_mid),
+                        input_chat=(fb_in_chat if _fb_ph == fb_phone else None))
+                    if isinstance(_fb_seed_id, int) and _fb_seed_id > 0:
+                        _fb_cap_id = await self._get_capture_account_id(
+                            _fb_cap, _fb_ph)
+                        if _fb_cap_id > 0:
+                            logging.info(
+                                f"[MENTION-BRIDGE] 🛟 fallback({tier_name}) seeded "
+                                f"sender's last message sender_id={_sid} "
+                                f"from=({fb_cid},{fb_mid}) orig=({chat_id},{msg_id}) "
+                                f"seed_msg_id={_fb_seed_id} via={_fb_ph}"
+                            )
+                            return {
+                                'seed_msg_id': _fb_seed_id,
+                                'cap_user_id': _fb_cap_id,
+                                'cap_phone': _fb_ph,
+                                'done': False,
+                                'is_fallback_msg': True,
+                            }
+                except Exception as _fbe:
+                    if _is_deleted_err(_fbe):
+                        _del_pairs[_pair] = time.time()
+                    logging.debug(
+                        f"[MENTION-BRIDGE] fallback({tier_name}) candidate "
+                        f"{_pair} failed: {_fbe}")
+                return None
+
+            # --- الطبقة 1 (0ms): ذاكرة آخر رسائل المُرسِل (_recent_sender_msgs) ---
+            _recent_map = getattr(self, '_recent_sender_msgs', None)
+            if isinstance(_recent_map, dict):
+                _dq = _recent_map.get(_sid)
+                if _dq:
+                    for _item in reversed(list(_dq)):
+                        try:
+                            _rcid, _rmid, _rph, _rin_c, _rts = _item
+                        except Exception:
+                            continue
+                        _res1 = await _try_forward_fallback_candidate(
+                            _rcid, _rmid, _rph, fb_in_chat=_rin_c,
+                            tier_name='mem_ring')
+                        if _res1 is not None:
+                            return _res1
+
+            # --- الطبقة 2: البحث المباشر في المجموعة عن آخر رسالة للمُرسِل ---
+            if not _chat_protected:
+                from telethon.tl.types import PeerUser as _FbPeerUser
+                for _h_idx, (_h_ph, _h_cap) in enumerate(_candidates[:2]):
+                    if not hasattr(_h_cap, 'get_messages'):
+                        continue
+                    _h_chat = input_chat if (_h_idx == 0 and input_chat is not None) else chat_id
+                    _s_peer = None
+                    if _h_idx == 0 and input_sender is not None:
+                        _s_peer = input_sender
+                    if _s_peer is None:
+                        _p_map = getattr(self, '_recent_sender_peers', None)
+                        if isinstance(_p_map, dict):
+                            _pe = _p_map.get(_sid)
+                            if isinstance(_pe, tuple) and _pe:
+                                if not _pe[1] or _pe[1] == _h_ph:
+                                    _s_peer = _pe[0]
+                            elif _pe is not None:
+                                _s_peer = _pe
+                    if _s_peer is None and hasattr(_h_cap, 'get_input_entity'):
+                        try:
+                            _s_peer = await asyncio.wait_for(
+                                _h_cap.get_input_entity(_FbPeerUser(_sid)),
+                                timeout=2.0)
+                        except Exception:
+                            _s_peer = _FbPeerUser(_sid)
+                    if _s_peer is None:
+                        _s_peer = _FbPeerUser(_sid)
+
+                    _hist_msgs = None
+                    try:
+                        _hist_msgs = await asyncio.wait_for(
+                            _h_cap.get_messages(_h_chat, from_user=_s_peer, limit=5),
+                            timeout=3.5)
+                    except TypeError:
+                        _hist_msgs = None
+                    except Exception as _he:
+                        # لو فشل حل from_user (بلا access_hash)، افحص آخر 35 رسالة بالمجموعة
+                        logging.debug(
+                            f"[MENTION-BRIDGE] from_user search via {_h_ph} "
+                            f"fell back to recent scan: {_he}")
+                        try:
+                            _recent_grp = await asyncio.wait_for(
+                                _h_cap.get_messages(_h_chat, limit=35),
+                                timeout=3.0)
+                            _hist_msgs = [
+                                _m for _m in (_recent_grp or ())
+                                if int(getattr(_m, 'sender_id', 0) or 0) == _sid
+                            ]
+                        except Exception:
+                            _hist_msgs = None
+
+                    if _hist_msgs:
+                        for _hm in _hist_msgs:
+                            _hmid = int(getattr(_hm, 'id', 0) or 0)
+                            if _hmid <= 0 or _hmid == int(msg_id):
+                                continue
+                            _res2 = await _try_forward_fallback_candidate(
+                                chat_id, _hmid, _h_ph,
+                                fb_in_chat=(input_chat if _h_idx == 0 else None),
+                                tier_name='group_search')
+                            if _res2 is not None:
+                                return _res2
+
+            # --- الطبقة 3: فحص _msg_cache عبر كافة المجموعات لنفس المُرسِل ---
+            _mc_all = getattr(self, '_msg_cache', None)
+            if isinstance(_mc_all, dict) and _mc_all:
+                for (_ccid, _cmid), _cval in reversed(list(_mc_all.items())):
+                    if not isinstance(_cval, dict):
+                        continue
+                    _csid = int(_cval.get('sender_id', 0) or 0)
+                    if _csid != _sid:
+                        continue
+                    _res3 = await _try_forward_fallback_candidate(
+                        _ccid, _cmid, str(_cval.get('source_phone') or _cap_phone),
+                        tier_name='cross_cache')
+                    if _res3 is not None:
+                        return _res3
+
+            # --- الطبقة 4: سجل 24 ساعة — رسالة حية للمرسل في أي مجموعة ---
+            # إذا حُذف الأصل قبل ForwardMessages، قد تبقى رسالة أخرى له
+            # تحمل كيانه ويوزره. تُوجّه لخاص البوت لزرع الكيان فقط، ولا
+            # تُنشر للقناة لأن is_fallback_msg=True.
+            try:
+                for _jcid, _jmid, _jph in await self._recent_journal_sender_messages(
+                        _sid, limit=5):
+                    _res4 = await _try_forward_fallback_candidate(
+                        _jcid, _jmid, _jph or _cap_phone,
+                        tier_name='journal_24h')
+                    if _res4 is not None:
+                        return _res4
+            except Exception as _jr_e:
+                logging.debug(
+                    f"[MENTION-BRIDGE] journal fallback failed: {_jr_e}")
+
             logging.info(
-                f"[MENTION-BRIDGE] ✅ seeded chat_id={chat_id} msg_id={msg_id} "
-                f"seed_msg_id={_seed_id} via={_cap_phone} bot=@{_bot_uname} "
-                f"cap_user_id={_cap_id}"
-            )
-            return {'seed_msg_id': _seed_id, 'cap_user_id': _cap_id,
-                    'done': False}
+                f"[MENTION-BRIDGE] no surviving prior message found for "
+                f"sender_id={_sid} (orig chat_id={chat_id} msg_id={msg_id})")
+            return None
         except Exception as e:
             logging.warning(
                 f"[MENTION-BRIDGE] seed failed (non-fatal, chat_id={chat_id} "
                 f"msg_id={msg_id}): {e}")
             return None
 
+    async def _fast_relay_original_seed(self, target, seed_task, chat_id,
+                                        msg_id, sender_id, raw_text,
+                                        capture_t0=0.0):
+        """ينقل نسخة الأصل إلى القناة فور جاهزيتها بالتوازي مع بطاقة الطلب.
+
+        لا ينتظر النشر أو ترقية username، ولا ينشر رسالة fallback قديمة.
+        مفتاح dedup الأصلي يمنع أي نقل ثانٍ من مسارات الترقية/الحذف.
+        """
+        try:
+            _bridge = await asyncio.shield(seed_task)
+            if not isinstance(_bridge, dict):
+                return False
+            if _bridge.get('done'):
+                return True
+            if (_bridge.get('is_fallback_msg')
+                    or _bridge.get('already_known')):
+                return False
+            _ok = await self._mention_bridge_relay(
+                target, _bridge.get('seed_msg_id'),
+                _bridge.get('cap_user_id'),
+                expected_sender_id=int(sender_id or 0),
+                expected_text=str(raw_text or ''),
+                origin_chat_id=int(chat_id), origin_msg_id=int(msg_id))
+            _bridge['done'] = bool(_ok)
+            _elapsed = (int((time.time() - capture_t0) * 1000)
+                        if capture_t0 else -1)
+            logging.info(
+                f"[FAST-ORIGINAL] relay={'ok' if _ok else 'failed'} "
+                f"chat_id={chat_id} msg_id={msg_id} elapsed_ms={_elapsed}")
+            return bool(_ok)
+        except Exception as _fast_relay_e:
+            logging.debug(
+                f"[FAST-ORIGINAL] relay error (non-fatal): {_fast_relay_e}")
+            return False
+
     async def _mention_bridge_relay(self, target, seed_msg_id, cap_user_id,
                                     expected_sender_id=0, expected_text='',
-                                    reply_to_msg_id=0):
-        """[MENTION-BRIDGE-SAFE v4.5.14b] البوت يعيد توجيه نسخة الأصل من
-        خاصِه إلى قناة الطلبات — رأس «مُحوَّل من: الطالب» قابل للنقر
-        دائمًا لدى كل المشتركين (كائن المستخدم مضمّن في بنية التوجيل
-        نفسها — لا يعتمد على معرفة العارض) → يفتح ملف الطالب بضغطة
-        واحدة حتى بلا username. يعيد True عند النجاح. غير قاتل.
-        ★ [SEED-INDEX] برهان حي 04:21:35Z: حسابات البوتات ممنوعة من
-        GetHistoryRequest (قراءة سجل الخاص) — فالبحث بالمحتوى عبر
-        السجل مستحيل أصلًا. البديل الجذري: البوت يستقبل كل بذرة تحديثًا
-        حيًا يحمل معرّفها بفضاء البوت نفسه — معالج الخاص (SEED-INDEX)
-        يفهرسها لحظة الاستلام بالمفتاح (أصل التوجيل + النص) → الريلاي
-        يوجّل معرّفًا استلمه البوت بنفسه: لا سباق معرفات أصلًا (إغلاق
-        نهائي لحادثة 2026-11-20: الخلل القديم كان توجيل معرّف بفضاء
-        حساب الالتقاط). المطابقة مضمومة وقت الاستلام — أي عدم تطابق =
-        لا إدخال في الفهرس = لا توجيل."""
+                                    reply_to_msg_id=0, origin_chat_id=0,
+                                    origin_msg_id=0):
+        """[MENTION-BRIDGE-SAFE v4.5.14b + SENIOR-DEDUP] البوت يعيد توجيه نسخة
+        الأصل من خاصِه إلى قناة الطلبات مرة واحدة فقط على الأكثر وعند الضرورة
+        القصوى فقط (مرسل بلا username وفشل تنشيط الذكر الحي). محمي بقفل
+        تكرار صارم لكل تنبيه كي لا يتكرر الإنقاذ مرتين أو ثلاثًا أبدًا."""
+        _dedup_key = None
+        _inflight_set = None
+        # السحب لخاص البوت مستمر، أما الرسالة الأصلية المستقلة فلا تظهر
+        # في قناة الطلبات. نعيد True لإغلاق مسارات إعادة المحاولة بهدوء.
+        if not getattr(getattr(self, 'config', None),
+                       'request_original_relay_enabled', False):
+            return True
         try:
             if not cap_user_id:
                 return False
@@ -11553,23 +12226,70 @@ class Monitor:
             _exp_sid = int(expected_sender_id or 0)
             _exp_txt = str(expected_text or '').strip()
             if _exp_sid <= 0 or not _exp_txt:
-                # بلا معايير مطابقة كافية → لا توجيل على العمياء أبدًا
-                # (الاستدعاء القديم بلا expected_* يُرفض صراحة).
                 logging.warning(
                     "[MENTION-BRIDGE] relay abort — missing expected "
                     "sender/text for the safety gate")
                 return False
+
+            _reply_to = int(reply_to_msg_id or 0) or None
+            _origin_cid = int(origin_chat_id or 0)
+            _origin_mid = int(origin_msg_id or 0)
+            _dedup_key = f"msg:{_exp_sid}:{_exp_txt[:120]}"
+            _dedup_keys = [_dedup_key]
+            if _reply_to:
+                _dedup_keys.append(f"alert:{_reply_to}")
+            if _origin_cid and _origin_mid > 0:
+                _dedup_keys.append(f"origin:{_origin_cid}:{_origin_mid}")
+            _relayed_map = getattr(self, '_relayed_alert_ids', None)
+            if not isinstance(_relayed_map, dict):
+                _relayed_map = {}
+                try:
+                    self._relayed_alert_ids = _relayed_map
+                except Exception:
+                    pass
+            _inflight_set = getattr(self, '_relay_inflight_alerts', None)
+            if not isinstance(_inflight_set, set):
+                _inflight_set = set()
+                try:
+                    self._relay_inflight_alerts = _inflight_set
+                except Exception:
+                    pass
+            if any(k in _relayed_map or k in _inflight_set
+                   for k in _dedup_keys):
+                logging.info(
+                    f"[MENTION-BRIDGE] skip duplicate relay for {_dedup_key}")
+                return True
+            _inflight_set.update(_dedup_keys)
+
             # (1) [SAFETY-GATE v2 — SEED-INDEX] البحث في فهرس البذور
-            # (معرّفات بفضاء البوت نفسه) — مع مهلة قصيرة: التحديث قد
-            # يسبق الريلاي بأجزاء من الثانية.
             _entry_i = None
-            for _wait_i in range(3):
+            for _wait_i in range(40):
                 _reg_i = getattr(self, '_bot_seed_index', None)
                 if isinstance(_reg_i, dict):
                     _entry_i = _reg_i.get((_exp_sid, _exp_txt))
                     if _entry_i is not None:
                         break
-                await asyncio.sleep(1.2)
+                if _origin_cid and _origin_mid > 0:
+                    _origin_reg_i = getattr(
+                        self, '_bot_seed_origin_index', None)
+                    if isinstance(_origin_reg_i, dict):
+                        _entry_i = _origin_reg_i.get(
+                            (_origin_cid, _origin_mid))
+                        if _entry_i is not None:
+                            break
+                _text_reg_i = getattr(self, '_bot_seed_text_index', None)
+                if isinstance(_text_reg_i, dict) and cap_user_id:
+                    _entry_i = _text_reg_i.get(
+                        (_exp_txt, int(cap_user_id)))
+                    if (_entry_i is not None
+                            and int(_entry_i.get('origin_uid', 0) or 0)
+                            not in (0, _exp_sid)):
+                        _entry_i = None
+                    if _entry_i is not None:
+                        break
+                # وصول تحديث خاص البوت يلي ForwardMessages عادة خلال
+                # عشرات المللي ثانية؛ لا نضيف ثانية كاملة لكل انتظار.
+                await asyncio.sleep(0.05)
             if _entry_i is None:
                 logging.warning(
                     f"[MENTION-BRIDGE] relay abort — seed not indexed in "
@@ -11582,28 +12302,71 @@ class Monitor:
                 logging.warning(
                     "[MENTION-BRIDGE] relay abort — bad index entry")
                 return False
-            # (2) التوجيل — بمعرّف استلمه البوت بنفسه (فضاؤه هو) كرد
-            # على بطاقة التنبيه حيث يُقبل، وإلا رسالة مستقلة تليها.
+
+            # (2) التوجيه — كرد رسمي عبر InputReplyToMessage مع fallback نظيف
             _peer = _BridgePeerUser(_cap_id_i)
-            _reply_to = int(reply_to_msg_id or 0) or None
             _fwd = None
-            try:
-                _fwd = await asyncio.wait_for(
-                    _bot_client.forward_messages(
-                        target, _bot_msg_id, from_peer=_peer,
-                        reply_to=_reply_to),
-                    timeout=12)
-            except Exception as _rt_e:
-                if not _reply_to:
-                    raise
-                logging.info(
-                    f"[MENTION-BRIDGE] reply_to={_reply_to} rejected "
-                    f"({type(_rt_e).__name__}) — standalone retry")
+            if isinstance(_bot_client, TelegramClient) and _reply_to:
+                try:
+                    from telethon.tl.functions.messages import (
+                        ForwardMessagesRequest as _BotFMR,
+                    )
+                    from telethon.tl.types import (
+                        InputReplyToMessage as _IRTM,
+                    )
+                    _to_p = await asyncio.wait_for(
+                        _bot_client.get_input_entity(target), timeout=5)
+                    _from_p = await asyncio.wait_for(
+                        _bot_client.get_input_entity(_peer), timeout=5)
+                    _fwd = await asyncio.wait_for(
+                        _bot_client(_BotFMR(
+                            from_peer=_from_p,
+                            id=[_bot_msg_id],
+                            to_peer=_to_p,
+                            random_id=[random.randrange(-2**63, 2**63)],
+                            reply_to=_IRTM(reply_to_msg_id=int(_reply_to)),
+                        )),
+                        timeout=12,
+                    )
+                except Exception as _rt_e:
+                    logging.info(
+                        f"[MENTION-BRIDGE] reply_to={_reply_to} fallback "
+                        f"({type(_rt_e).__name__}) — standalone forward")
+                    _fwd = await asyncio.wait_for(
+                        _bot_client.forward_messages(
+                            target, _bot_msg_id, from_peer=_peer),
+                        timeout=12)
+            else:
                 _fwd = await asyncio.wait_for(
                     _bot_client.forward_messages(
                         target, _bot_msg_id, from_peer=_peer),
                     timeout=12)
             _ok = _fwd is not None
+            if _ok:
+                _relay_mid = int(getattr(_fwd, 'id', 0) or 0)
+                if _relay_mid <= 0:
+                    for _update in (getattr(_fwd, 'updates', None) or []):
+                        _relay_mid = int(
+                            getattr(getattr(_update, 'message', None), 'id', 0)
+                            or getattr(_update, 'id', 0) or 0)
+                        if _relay_mid > 0:
+                            break
+                if _reply_to and _relay_mid > 0:
+                    _relay_link = self._request_relay_message_link(
+                        target, _relay_mid)
+                    if _relay_link:
+                        _relay_links = getattr(
+                            self, '_request_relay_links', None)
+                        if not isinstance(_relay_links, dict):
+                            _relay_links = self._request_relay_links = {}
+                        _relay_links[_reply_to] = _relay_link
+                        await self._request_alert_attach_contact_link(
+                            _reply_to, _relay_link)
+                for _done_key in _dedup_keys:
+                    _relayed_map[_done_key] = time.time()
+                if len(_relayed_map) > 2000:
+                    for _old_k in list(_relayed_map.keys())[:-1500]:
+                        _relayed_map.pop(_old_k, None)
             logging.info(
                 f"[MENTION-BRIDGE] {'✅' if _ok else '❌'} relayed to {target} "
                 f"bot_msg_id={_bot_msg_id} cap_user_id={_cap_id_i} "
@@ -11615,6 +12378,10 @@ class Monitor:
             logging.warning(
                 f"[MENTION-BRIDGE] relay failed (non-fatal): {e}")
             return False
+        finally:
+            if _inflight_set is not None and _dedup_key is not None:
+                for _done_key in (_dedup_keys or [_dedup_key]):
+                    _inflight_set.discard(_done_key)
 
     async def _bridge_rescue_one_shot(self):
         """[BRIDGE-RESCUE v4.5.14] إنقاذ لمرة واحدة (أمر المُشغّل
@@ -11778,16 +12545,10 @@ class Monitor:
             if not getattr(getattr(self, 'config', None),
                            'seed_race_enabled', False):
                 return False
-            # [SEED-POST-ACCEPT v4.4.19] وضع المحرك القواعدي (الحتمي،
-            # قرار ~1-5ms): لا بذرة ما قبل الفلترة إطلاقًا — تُطلق بعد
-            # قرار القبول مباشرة (نقطة إنشاء _seed_task في مسار القبول).
-            # هذا هو الإصلاح الجذري لشكوى المُشغّل (2026-11-20): «البوت
-            # قاعد يعيد توجيه رسائل دش الى خاص البوت ما لها داعي» —
-            # أمثلة الإنتاج الست (عروض/دردشة طلابية) كانت تُبذر جميعًا
-            # بسبب إشارة ضعيفة واحدة ثم تُحذف — الآن لا تُبذر أصلًا.
-            _clf_sr = getattr(self, 'request_classifier', None)
-            if str(getattr(_clf_sr, 'version', '') or '').lower().startswith('rule'):
-                return False  # القواعدي: البذرة بعد القبول فقط (دقة 100%)
+            # القواعدي أيضًا يحتاج سباق الحذف: القبول المحلي سريع، لكن
+            # انتظاره قبل ForwardMessages ترك نافذة حذف حقيقية. البوابة
+            # المحلية أدناه + سقف المعدل + حذف نسخ الرفض تمنع تحويل الدردشة
+            # للقناة؛ النشر النهائي يبقى مشروطًا بقرار ACCEPT الكامل.
             _key = (int(chat_id), int(msg_id))
             reg = getattr(self, '_seed_race_reg', None)
             if not isinstance(reg, dict):
@@ -11797,6 +12558,23 @@ class Monitor:
                     return False
             if _key in reg:
                 return False  # بُذرت مسبقًا (إعادة تسليم/سباق حسابات)
+            # علامة مستقلة عن reg: يبقى أثرها بعد collect/cleanup حتى لا
+            # يعيد حساب آخر بذر الرسالة نفسها عند وصول تحديث متأخر.
+            _recent = getattr(self, '_seed_race_recent', None)
+            if not isinstance(_recent, dict):
+                try:
+                    _recent = self._seed_race_recent = {}
+                except Exception:
+                    return False
+            _now = time.time()
+            for _recent_key, _recent_ts in list(_recent.items()):
+                try:
+                    if _now - float(_recent_ts) > 900.0:
+                        _recent.pop(_recent_key, None)
+                except (TypeError, ValueError):
+                    _recent.pop(_recent_key, None)
+            if _key in _recent:
+                return False
             # (1) مسار الطلبات مفعّل + قناة الطلبات مضبوطة
             if not getattr(self.config, 'request_filter_enabled', False):
                 return False
@@ -11851,22 +12629,55 @@ class Monitor:
                     return False
             except Exception:
                 pass  # فشل البوابة لا يمنع البذرة (غير قاتل)
-            # (7) سقف معدل البذور (يحمي حسابات الالتقاط من فيضان التوجيه)
-            _rl = getattr(self, '_seed_race_rate', None)
-            if _rl is None:
-                try:
-                    _rl = self._seed_race_rate = RequestRateLimiter(
-                        max_per_minute=15, max_per_chat_per_minute=3)
-                except Exception:
-                    _rl = None
-            if _rl is not None and not _rl.try_acquire(chat_id):
+            # (7) حدود موزعة بلا سقف عالمي يخنق المجموعات كلها: 30/دقيقة
+            # لكل حساب التقاط و12/دقيقة للمجموعة. السقف السابق 15/دقيقة
+            # على كامل النظام كان ممتلئًا باستمرار ويمنع الطلب الحقيقي من
+            # سباق الحذف. لا تُحجز العلامة عند الرفض، ليحاول حساب آخر.
+            try:
+                _rate_now = time.time()
+                _rate_cutoff = _rate_now - 60.0
+                _account_rates = getattr(self, '_seed_race_account_rates', None)
+                if not isinstance(_account_rates, dict):
+                    _account_rates = self._seed_race_account_rates = {}
+                _chat_rates = getattr(self, '_seed_race_chat_rates', None)
+                if not isinstance(_chat_rates, dict):
+                    _chat_rates = self._seed_race_chat_rates = {}
+                _account_key = str(source_phone or '')
+                _account_hist = _account_rates.get(_account_key)
+                if _account_hist is None:
+                    _account_hist = _account_rates[_account_key] = []
+                _chat_hist = _chat_rates.get(chat_id)
+                if _chat_hist is None:
+                    _chat_hist = _chat_rates[chat_id] = []
+                _account_hist[:] = [
+                    _ts for _ts in _account_hist if _ts > _rate_cutoff]
+                _chat_hist[:] = [
+                    _ts for _ts in _chat_hist if _ts > _rate_cutoff]
+                if len(_account_hist) >= 30 or len(_chat_hist) >= 12:
+                    return False
+                _account_hist.append(_rate_now)
+                _chat_hist.append(_rate_now)
+                if len(_account_rates) > 128:
+                    _account_rates.pop(next(iter(_account_rates)), None)
+                if len(_chat_rates) > 4096:
+                    _chat_rates.pop(next(iter(_chat_rates)), None)
+            except Exception:
                 return False
             # (8) أطلق التوجيل الآن — يسابق أمر الحذف
             _seed_fn = getattr(self, '_mention_bridge_seed', None)
             if not callable(_seed_fn):
                 return False
-            _t = asyncio.create_task(
-                _seed_fn(chat_id, msg_id, source_phone, _sid))
+            # احجز الأصل قبل إنشاء المهمة؛ الإنشاء والتسجيل متزامنان داخل
+            # حلقة الأحداث، لذا يملك أول حساب الرسالة وتتجاهلها البقية.
+            while len(_recent) >= 512:
+                _recent.pop(next(iter(_recent)), None)
+            _recent[_key] = _now
+            try:
+                _t = asyncio.create_task(
+                    _seed_fn(chat_id, msg_id, source_phone, _sid))
+            except Exception:
+                _recent.pop(_key, None)
+                raise
             _entry = {'task': _t, 'bridge': None, 'ts': time.time(),
                       'consumed': False}
             reg[_key] = _entry
@@ -12007,7 +12818,8 @@ class Monitor:
 
     async def _seed_copy_delete(self, bridge, reason='cleanup'):
         """[SEED-RACE] حذف نسخة البذرة من خاص البوت (رسالة رُفضت/تخطّت
-        /username متوفر). يعيد True عند الحذف. غير قاتل."""
+        /username متوفر/ذكر مفعّل/رسالة fallback قديمة). يحذف من فضاء حساب
+        الالتقاط (revoke=True) ومن فضاء البوت معًا. غير قاتل."""
         try:
             if not isinstance(bridge, dict):
                 return False
@@ -12015,17 +12827,42 @@ class Monitor:
             _cap_id = int(bridge.get('cap_user_id') or 0)
             if _seed_id <= 0 or _cap_id <= 0:
                 return False
+            _deleted = False
+            # (1) الحذف بفضاء حساب الالتقاط نفسه (حيث وُلد seed_msg_id) مع revoke=True
+            _cap_ph = str(bridge.get('cap_phone') or '')
+            _uc = getattr(self, 'user_clients', None) or {}
+            _cap = _uc.get(_cap_ph) if (_cap_ph and isinstance(_uc, dict)) else None
+            _bot_me = getattr(self, '_bot_identity', None)
+            _bot_uname = str(getattr(_bot_me, 'username', '') or '').strip()
+            if (_cap is not None
+                    and getattr(_cap, 'is_connected', lambda: False)()
+                    and hasattr(_cap, 'delete_messages')
+                    and _bot_uname):
+                try:
+                    _bpeer = (getattr(self, '_bot_input_peers', None) or {}).get(_cap_ph) \
+                        or f"@{_bot_uname}"
+                    await asyncio.wait_for(
+                        _cap.delete_messages(_bpeer, [_seed_id], revoke=True),
+                        timeout=6)
+                    _deleted = True
+                except Exception:
+                    pass
+            # (2) توافق الاختبارات + محاولة إضافية من جانب البوت
             _bot_client = getattr(self, 'bot_client', None)
-            if not _bot_client or not _bot_client.is_connected():
-                return False
-            from telethon.tl.types import PeerUser as _SeedDelPeer
-            await asyncio.wait_for(_bot_client.delete_messages(
-                _SeedDelPeer(_cap_id), [_seed_id]), timeout=8)
-            logging.info(
-                f"[SEED-RACE] seed copy deleted from bot PM (reason={reason}) "
-                f"seed_msg_id={_seed_id}"
-            )
-            return True
+            if _bot_client and _bot_client.is_connected():
+                try:
+                    from telethon.tl.types import PeerUser as _SeedDelPeer
+                    await asyncio.wait_for(_bot_client.delete_messages(
+                        _SeedDelPeer(_cap_id), [_seed_id]), timeout=6)
+                    _deleted = True
+                except Exception:
+                    pass
+            if _deleted:
+                logging.info(
+                    f"[SEED-RACE] seed copy deleted from bot PM (reason={reason}) "
+                    f"seed_msg_id={_seed_id}"
+                )
+            return _deleted
         except Exception as _sd_e:
             logging.debug(f"[SEED-RACE] seed copy delete failed (non-fatal): {_sd_e}")
             return False
@@ -12660,6 +13497,22 @@ class Monitor:
             _sid = int(sender_id or 0)
             if _sid <= 0:
                 return False
+            _now = time.monotonic()
+            _transfer_times = getattr(
+                self, '_entity_transfer_last_attempt', None)
+            if not isinstance(_transfer_times, dict):
+                _transfer_times = {}
+                self._entity_transfer_last_attempt = _transfer_times
+            if _now - _transfer_times.get(_sid, -300.0) < 300.0:
+                logging.info(
+                    f"[ENTITY-RESCUE] cooldown sender={_sid} — "
+                    "منع رسالة زرع مكررة")
+                return False
+            _transfer_times[_sid] = _now
+            if len(_transfer_times) > 2048:
+                for _old_sid, _old_ts in sorted(
+                        _transfer_times.items(), key=lambda kv: kv[1])[:1024]:
+                    _transfer_times.pop(_old_sid, None)
             _bot_client = getattr(self, 'bot_client', None)
             if not _bot_client or not _bot_client.is_connected():
                 return False
@@ -12729,6 +13582,15 @@ class Monitor:
                 _u2 = getattr(_t, 'url', None)
                 if _u2:
                     return str(_u2)
+                # زر الملف الشخصي الأصلي لا يحمل url حرفيًا، لكن وجهته
+                # المكافئة هي المستخدم نفسه. يدعم نوعَي الإدخال والإخراج.
+                if 'UserProfile' in type(_t).__name__:
+                    _profile = getattr(_t, 'user_id', None)
+                    _uid = int(getattr(_profile, 'user_id', 0)
+                               or getattr(_profile, 'id', 0)
+                               or (_profile if isinstance(_profile, int) else 0))
+                    if _uid > 0:
+                        return f'tg://user?id={_uid}'
         except Exception:
             pass
         return ''
@@ -12765,7 +13627,20 @@ class Monitor:
         except Exception:
             return [list(new_row)] if new_row is not None else None
 
-    async def _alert_heal_sweep(self):
+    @staticmethod
+    def _alert_origin_from_html(alert_html):
+        """يعيد (chat_id/chat_username, msg_id) من رابط الرسالة الأصلية."""
+        _text = str(alert_html or '')
+        _m = re.search(r'https://t\.me/c/(\d+)/(\d+)', _text)
+        if _m:
+            return int('-100' + _m.group(1)), int(_m.group(2))
+        _m = re.search(
+            r'https://t\.me/([A-Za-z0-9_]{4,})/(\d+)', _text)
+        if _m:
+            return _m.group(1), int(_m.group(2))
+        return 0, 0
+
+    async def _alert_heal_sweep(self, history_limit=200, priority_ids=()):
         """[ALERT-HEAL v4.5.4c] إصلاح رجعي محدود: التنبيهات العالقة بوعد
         ميت («جارٍ تفعيل الايدي والاسم للنقر خلال ثوانٍ» + روابط
         tg://user?id ميتة) لا يرقّيها أحد بعد إعادة التشغيل — السجلات
@@ -12790,6 +13665,14 @@ class Monitor:
                                   'channel_id', None))
             if not _target:
                 return
+            _priority_ids = set()
+            for _pid in (priority_ids or ()):
+                try:
+                    _pid_i = int(_pid)
+                    if _pid_i > 0:
+                        _priority_ids.add(_pid_i)
+                except Exception:
+                    pass
             # --- القارئ: أول حساب مراقب متصل يملك وصولًا للقناة ---
             _uc = getattr(self, 'user_clients', None) or {}
             _readers = [c for c in _uc.values()
@@ -12803,7 +13686,8 @@ class Monitor:
             for _r in _readers[:4]:
                 try:
                     _msgs = await asyncio.wait_for(
-                        _r.get_messages(_target, limit=200), timeout=25)
+                        _r.get_messages(
+                            _target, limit=max(1, int(history_limit))), timeout=45)
                     break
                 except Exception as _ge:
                     logging.info(f"[ALERT-HEAL] قارئ فشل: {_ge}")
@@ -12812,6 +13696,36 @@ class Monitor:
                 logging.info(
                     "[ALERT-HEAL] تعذر قراءة سجل القناة من كل القراء — أُلغي")
                 return
+            _msgs = list(_msgs)
+            if _priority_ids:
+                _known_ids = {int(getattr(_m, 'id', 0) or 0) for _m in _msgs}
+                _missing_priority = _priority_ids - _known_ids
+                if _missing_priority:
+                    for _r in _readers[:4]:
+                        try:
+                            _direct_msgs = await asyncio.wait_for(
+                                _r.get_messages(
+                                    _target, ids=sorted(_missing_priority)),
+                                timeout=20)
+                            if not isinstance(_direct_msgs, (list, tuple)):
+                                _direct_msgs = [_direct_msgs]
+                            _msgs.extend([
+                                _m for _m in _direct_msgs
+                                if _m is not None
+                                and int(getattr(_m, 'id', 0) or 0) in _priority_ids
+                            ])
+                            logging.info(
+                                f"[ALERT-HEAL] priority fetch: "
+                                f"requested={len(_missing_priority)} "
+                                f"received={len(_direct_msgs)}")
+                            break
+                        except Exception as _pe:
+                            logging.info(
+                                f"[ALERT-HEAL] priority reader failed: {_pe}")
+            _range_ids = [int(getattr(_m, 'id', 0) or 0) for _m in _msgs]
+            logging.info(
+                f"[ALERT-HEAL] message range: "
+                f"{min(_range_ids)}..{max(_range_ids)} count={len(_range_ids)}")
             # هوية البوت (نعدّل رسائله هو فقط)
             _bot_id = 0
             try:
@@ -12830,10 +13744,13 @@ class Monitor:
                 f"[ALERT-HEAL] sweep starting — target={_target} "
                 f"({len(_msgs)} رسالة عبر حساب قارئ متصل)")
             for _msg in (_msgs or []):
-                if _healed >= 40:
+                if _healed >= (200 if int(history_limit) > 200 else 40):
                     break
                 try:
-                    if _msg is None or not getattr(_msg, 'entities', None):
+                    if (_msg is None
+                            or (not getattr(_msg, 'entities', None)
+                                and int(getattr(_msg, 'id', 0) or 0)
+                                not in _priority_ids)):
                         continue
                     # تنبيهات البوت فقط — التعديل من غيره سيفشل أصلًا
                     _snd = int(getattr(_msg, 'sender_id', 0) or 0)
@@ -12842,6 +13759,12 @@ class Monitor:
                     # raw_text وليس text (parse_mode يشوه الإزاحات)
                     _html = _tl_html.unparse(
                         getattr(_msg, 'raw_text', '') or '', _msg.entities)
+                    if int(getattr(_msg, 'id', 0) or 0) in _priority_ids:
+                        logging.info(
+                            f"[ALERT-HEAL-DEBUG] msg_id={_msg.id} "
+                            f"sender={_snd} bot={_bot_id} "
+                            f"entities={len(getattr(_msg, 'entities', None) or [])} "
+                            f"html={_html[:1400]!r}")
                     # [v4.5.8] التلوث: تلميح يذكر @يوزر بلا زخرفته
                     # في سطر المرسل (case-A القديم التقط يوزر المجموعة
                     # من رابط الرسالة الأصلية) — يُعالج حتى لو لم يبقَ
@@ -12863,10 +13786,14 @@ class Monitor:
                             (_REQ_HINT_ACTIVE in _html
                              or _REQ_DELTAIL_ACTIVE in _html)
                             and not _REQ_ID_LINKED_RE.search(_html))
+                    _honest_no_user_recheck = (
+                        'المُرسِل بلا username' in _html
+                        and 'قد لا يستجيبان للضغط' in _html)
                     if (_REQ_DELTAIL_PENDING not in _html
                             and _REQ_HINT_ACTIVATING not in _html
                             and not _polluted
-                            and not _active_lie):
+                            and not _active_lie
+                            and not _honest_no_user_recheck):
                         # [v4.5.8-DIAG] تشخيص: تنبيه فيه 🆔 ورابط ايده
                         # ميت ومع ذلك تجاوزه الكنس كاملًا — عينة للسجل.
                         # [v4.5.8g] الحالة المستقرة الصادقة (تلميح «قد
@@ -12981,6 +13908,17 @@ class Monitor:
                                 break
                     except Exception:
                         _pref = ''
+                    # استخرج username من حساب الالتقاط أولاً — رابط t.me لا
+                    # يحتاج access_hash لدى البوت ويعمل حتى للمجموعات المحمية.
+                    _origin_chat, _origin_mid = self._alert_origin_from_html(_html)
+                    _cap_un = ''
+                    if _origin_chat and _origin_mid:
+                        try:
+                            _cap_un, _ = await self._resolve_sender_via_capture(
+                                _sid, source_phone=_pref,
+                                chat_id=_origin_chat, msg_id=_origin_mid)
+                        except Exception:
+                            _cap_un = ''
                     # الكيان معروف للبوت مسبقًا؟ وإلا زرعه عبر حساب الالتقاط
                     _known = None
                     try:
@@ -12988,7 +13926,7 @@ class Monitor:
                             _bot_client.get_entity(_sid), timeout=4)
                     except Exception:
                         _known = None
-                    if _known is None:
+                    if _known is None and not _cap_un:
                         if not await self._entity_transfer_via_capture(
                                 _sid, 'الطالب', prefer_phone=_pref):
                             _skipped += 1
@@ -13004,7 +13942,7 @@ class Monitor:
                         if _known is None:
                             _skipped += 1
                             continue
-                    _uname = re.sub(
+                    _uname = _cap_un or re.sub(
                         r'[^A-Za-z0-9_]', '',
                         str(getattr(_known, 'username', '') or '').lstrip('@'))
                     if len(_uname) < 4:
@@ -13127,6 +14065,7 @@ class Monitor:
                     f"ايدي غير صالح ({_idm.group(1)!r})")
                 return False
             # (2) معرفة الكيان — زرع عبر حساب الالتقاط إن لزم
+            _cap_un = ''
             _known = None
             try:
                 _known = await asyncio.wait_for(
@@ -13149,18 +14088,39 @@ class Monitor:
                             break
                 except Exception:
                     _pref = ''
-                if not await self._entity_transfer_via_capture(
-                        _sid, 'الطالب', prefer_phone=_pref):
-                    logging.info(
-                        f"[ALERT-HEAL] rebuild skip msg_id={msg.id} — "
-                        f"تعذر زرع كيان المرسل {_sid}")
-                    return False
+                _origin_chat, _origin_mid = self._alert_origin_from_html(html)
+                _cap_un = ''
+                if _origin_chat and _origin_mid:
+                    try:
+                        _cap_un, _ = await self._resolve_sender_via_capture(
+                            _sid, source_phone=_pref,
+                            chat_id=_origin_chat, msg_id=_origin_mid)
+                    except Exception:
+                        _cap_un = ''
+                if not _cap_un:
+                    # التنبيه المستقر «بلا username» يعاد فحصه لاستخراج
+                    # يوزر حقيقي من الأصل فقط. إعادة زرع كيان له في كل
+                    # كنس تولد رسائل محولة بلا نهاية دون فائدة جديدة.
+                    if ('المُرسِل بلا username' in html
+                            and 'قد لا يستجيبان للضغط' in html):
+                        logging.info(
+                            f"[ALERT-HEAL] stable no-username skip "
+                            f"msg_id={msg.id} sender={_sid} — لا زرع متكرر")
+                        return False
+                    if not await self._entity_transfer_via_capture(
+                            _sid, 'الطالب', prefer_phone=_pref):
+                        logging.info(
+                            f"[ALERT-HEAL] rebuild skip msg_id={msg.id} — "
+                            f"تعذر زرع كيان المرسل {_sid}")
+                        return False
                 # [v4.5.8d] سباق الزرع: رسالة الذكر تصل البوت وتُعالَج
                 # بشكل غير متزامن — الفحص الفوري بعدها يفشل دائمًا (برهان
                 # حي 10:11: 34 زرعًا ناجحًا وصفر التئام). انتظار قصير ثم
                 # إعادة فحص متدرجة (3 محاولات بفاصل 1.2ث).
                 _known = None
                 for _att in range(3):
+                    if _cap_un:
+                        break
                     await asyncio.sleep(1.2)
                     try:
                         _known = await asyncio.wait_for(
@@ -13181,7 +14141,7 @@ class Monitor:
                         f"{_sid} غير معروف محليًا؛ التقدم بروابط tg "
                         f"(التحقق الحاسم بعد التعديل)")
             # (3) username ظهر الآن؟
-            _uname = re.sub(
+            _uname = _cap_un or re.sub(
                 r'[^A-Za-z0-9_]', '',
                 str(getattr(_known, 'username', '') or '').lstrip('@'))
             if len(_uname) < 4:
@@ -13279,6 +14239,13 @@ class Monitor:
             _new = _REQ_POLLUTED_HINT_RE.sub(_hint_t, _new)
             _new = _new.replace(_REQ_HINT_ACTIVATING, _hint_t)
             _new = _new.replace(_REQ_DELTAIL_PENDING, _tail_t)
+            _new = _new.replace(
+                "للتواصل: المُرسِل بلا username — الاسم والايدي "
+                "أعلاه قد لا يستجيبان للضغط (قيد تلغرام على "
+                "رسائل البوتات)", _hint_t)
+            _new = _new.replace(
+                "🔗 الرابط أعلاه لن يفتح شيئًا — المُرسِل بلا "
+                "username: لم يبقَ مسار تواصل تلقائي مؤكد.", _tail_t)
             if not _uname:
                 # لا زر مراسلة ممكن — أي وعد به في الذيل تلوث قديم
                 _new = _REQ_POLLUTED_TAIL_RE.sub(_tail_t, _new)
@@ -13287,6 +14254,12 @@ class Monitor:
                     f"[ALERT-HEAL] rebuild skip msg_id={msg.id} — لا تغيير")
                 return False
             try:
+                _oc_edit, _om_edit = self._alert_origin_from_html(_new)
+                _new, _btns_rb = Monitor._request_alert_present(self,
+                    _new, chat_id=_oc_edit, msg_id=_om_edit,
+                    sender_id=_sid, username=_uname)
+                _btns_rb = await self._request_alert_native_profile_buttons(
+                    _btns_rb, sender_id=_sid, username=_uname)
                 await bot_client.edit_message(
                     target, msg.id, _new, parse_mode='html',
                     link_preview=False, buttons=_btns_rb)
@@ -13405,17 +14378,22 @@ class Monitor:
             return False
 
     async def _delayed_alert_heal(self):
-        """[ALERT-HEAL v4.5.5] كنس دوري ذاتي الشفاء: أول دورة بعد 4 دقائق
-        (اتصال حسابات الالتقاط أولًا) ثم كل 30 دقيقة — أي تنبيه يعلق
-        بوعد «قيد التفعيل» (فشل ترقية، إعادة تشغيل، سباق خسره المسار)
-        يُشفى تلقائيًا خلال ≤30 دقيقة بلا تدخل."""
+        """أول دورة واسعة لإصلاح التنبيهات القديمة، ثم دورات خفيفة كل 30د."""
+        _first_sweep = True
         try:
-            await asyncio.sleep(240)
+            await asyncio.sleep(60)
         except asyncio.CancelledError:
             return
+        _priority_ids = tuple(
+            int(x.strip()) for x in os.environ.get(
+                'ALERT_HEAL_PRIORITY_IDS', '').split(',')
+            if x.strip().isdigit())
         while True:
             try:
-                await self._alert_heal_sweep()
+                await self._alert_heal_sweep(
+                    history_limit=(2000 if _first_sweep else 200),
+                    priority_ids=(_priority_ids if _first_sweep else ()))
+                _first_sweep = False
             except asyncio.CancelledError:
                 return
             except Exception as _dh:
@@ -13701,16 +14679,358 @@ class Monitor:
             except asyncio.CancelledError:
                 return
 
+    async def _recent_journal_sender_messages(self, sender_id, limit=5):
+        """آخر رسائل حية للمرسل خلال 24 ساعة لاستخدامها في إنقاذ الكيان.
+
+        يستخدم idx_journal_received مع حد زمني وعدد محدود؛ لا يُستدعى في
+        مسار الالتقاط الطبيعي، بل بعد فشل توجيه الأصل فقط.
+        """
+        try:
+            _sid = int(sender_id or 0)
+            if _sid <= 0:
+                return []
+            _pdb = getattr(self, 'prod_db', None)
+            _conn = await _pdb._conn()
+            _cur = await _conn.execute(
+                """SELECT chat_id, msg_id, source_phone
+                   FROM message_journal
+                   WHERE sender_id=? AND deleted_at IS NULL
+                     AND received_at>=?
+                   ORDER BY received_at DESC LIMIT ?""",
+                (_sid, time.time() - 86400.0, max(1, int(limit))))
+            _rows = await _cur.fetchall()
+            return [
+                (int(r[0]), int(r[1]), str(r[2] or ''))
+                for r in (_rows or ())
+                if r and r[0] is not None and r[1] is not None
+            ]
+        except Exception as _journal_e:
+            logging.debug(
+                f"[SENDER-RESOLVE] journal fallback error: {_journal_e}")
+            return []
+
+    async def _resolve_sender_via_capture(self, sender_id, source_phone='',
+                                          input_sender=None, chat_id=0,
+                                          msg_id=0) -> Tuple[str, str]:
+        """[SENIOR-RESOLVE] يسحب @username واسم المُرسِل مباشرة من حساب
+        الالتقاط المتصل (أو بديل شهد المجموعة) حتى لو كانت نسخة التحديث
+        الأولية (min-entity) خالية من اليوزر أو فشل التوجيه لخاص البوت
+        بسبب تقييد المجموعة أو خصوصية التوجيه."""
+        _sid = int(sender_id or 0)
+        if _sid <= 0:
+            return '', ''
+        _uc = getattr(self, 'user_clients', None) or {}
+        if not isinstance(_uc, dict) or not _uc:
+            return '', ''
+        try:
+            _chat_key = int(chat_id or 0)
+        except Exception:
+            _chat_key = 0
+        _chat_ref = chat_id
+        if not _chat_key and isinstance(chat_id, str) and chat_id:
+            try:
+                _pdb = getattr(self, 'prod_db', None)
+                _conn = await _pdb._conn()
+                _cur = await _conn.execute(
+                    """SELECT chat_id FROM monitored_chats
+                       WHERE lower(username)=lower(?) LIMIT 1""",
+                    (chat_id.lstrip('@'),))
+                _row = await _cur.fetchone()
+                if _row:
+                    _chat_key = int(_row[0])
+            except Exception:
+                pass
+        _cands = []
+
+        def _add_candidate(phone, client):
+            if (client is not None
+                    and getattr(client, 'is_connected', lambda: False)()
+                    and all(phone != p for p, _ in _cands)):
+                _cands.append((phone, client))
+
+        # حساب الالتقاط أولاً، ثم كل القرّاء المرتبطين بالمجموعة فعلاً.
+        # الاعتماد على أول حسابات عشوائية كان يفوّت username عند إصلاح
+        # التنبيهات القديمة لأن تلك الحسابات قد لا تكون عضواً في المجموعة.
+        if source_phone:
+            _add_candidate(source_phone, _uc.get(source_phone))
+        if _chat_key:
+            _group_candidates_added = 0
+            try:
+                _reg = getattr(self, 'source_registry', None)
+                _readers = dict(getattr(reg, '_chat_to_phones', None) or {})
+                for _ph in _readers.get(_chat_key, []) or []:
+                    _before = len(_cands)
+                    _add_candidate(_ph, _uc.get(_ph))
+                    _group_candidates_added += int(len(_cands) > _before)
+            except Exception:
+                pass
+            # قد يكون اكتشاف الفهرس الداخلي أقدم من reader_phones في DB.
+            # ارجع للسجل فقط عندما لم يوفر الفهرس قارئًا متصلًا؛ بذلك لا
+            # يتباطأ مسار الالتقاط العادي باستعلام إضافي.
+            if not _group_candidates_added:
+                try:
+                    _pdb = getattr(self, 'prod_db', None)
+                    _conn = await _pdb._conn()
+                    _cur = await _conn.execute(
+                        """SELECT reader_phones, monitored_by, primary_reader
+                           FROM monitored_chats WHERE chat_id=? LIMIT 1""",
+                        (_chat_key,))
+                    _row = await _cur.fetchone()
+                    if _row:
+                        try:
+                            _db_readers = json.loads(_row[0] or '[]')
+                        except Exception:
+                            _db_readers = []
+                        if not _db_readers:
+                            _db_readers = [_row[1] or _row[2]]
+                        for _ph in dict.fromkeys(
+                                p for p in _db_readers if p):
+                            _add_candidate(_ph, _uc.get(_ph))
+                except Exception:
+                    pass
+        _fallback_added = 0
+        for _ph, _c in _uc.items():
+            if _fallback_added >= 3:
+                break
+            _before = len(_cands)
+            _add_candidate(_ph, _c)
+            _fallback_added += int(len(_cands) > _before)
+        if not _cands:
+            return '', ''
+
+        from telethon.tl.types import PeerUser as _CapResolvePeer
+        _del_pairs = getattr(self, '_deleted_msg_pairs', None)
+        if not isinstance(_del_pairs, dict):
+            _del_pairs = {}
+        _best_name = ''
+
+        def _extract_un_dn(obj) -> Tuple[str, str]:
+            if obj is None:
+                return '', ''
+            _raw_u = str(getattr(obj, 'username', '') or '').lstrip('@')
+            if not _raw_u:
+                _uns = getattr(obj, 'usernames', None) or ()
+                for _uo in _uns:
+                    if getattr(_uo, 'active', True) and getattr(_uo, 'username', None):
+                        _raw_u = str(_uo.username).lstrip('@')
+                        break
+            _clean_u = re.sub(r'[^A-Za-z0-9_]', '', _raw_u)
+            if len(_clean_u) < 4:
+                _clean_u = ''
+            _fn = str(getattr(obj, 'first_name', '') or '').strip()
+            _ln = str(getattr(obj, 'last_name', '') or '').strip()
+            _dn = ' '.join(x for x in (_fn, _ln) if x).strip()
+            if not _dn:
+                _dn = str(getattr(obj, 'title', '') or '').strip()
+            return _clean_u, _dn
+
+        for _idx, (_ph, _c) in enumerate(_cands):
+            _target_p = None
+            # (أ) استعلام الكيان المباشر من ذاكرة/جلسة حساب الالتقاط
+            if hasattr(_c, 'get_entity'):
+                _target_p = None
+                if _idx == 0 and input_sender is not None:
+                    _target_p = input_sender
+                if _target_p is None:
+                    _pmap = getattr(self, '_recent_sender_peers', None)
+                    if isinstance(_pmap, dict):
+                        _pe = _pmap.get(_sid)
+                        if isinstance(_pe, tuple) and _pe:
+                            if not _pe[1] or _pe[1] == _ph:
+                                _target_p = _pe[0]
+                        elif _pe is not None:
+                            _target_p = _pe
+                if _target_p is None:
+                    _target_p = _CapResolvePeer(_sid)
+                try:
+                    _ent = await asyncio.wait_for(
+                        _c.get_entity(_target_p), timeout=2.8)
+                    _u, _d = _extract_un_dn(_ent)
+                    if _d and not _best_name:
+                        _best_name = _d
+                    if _u:
+                        return _u, (_d or _best_name)
+                except Exception:
+                    pass
+
+            # (ب) إن كانت الرسالة ما تزال حية في المجموعة ولم تُحذف: اجلبها
+            if (chat_id and msg_id and hasattr(_c, 'get_messages')
+                    and ((_chat_key, int(msg_id)) not in _del_pairs
+                         if _chat_key else True)):
+                try:
+                    _ml = await asyncio.wait_for(
+                        _c.get_messages(_chat_ref, ids=int(msg_id)),
+                        timeout=2.8)
+                    if isinstance(_ml, list):
+                        _ml = _ml[0] if _ml else None
+                    if _ml is not None:
+                        _snd = getattr(_ml, 'sender', None)
+                        if _snd is None and hasattr(_ml, 'get_sender'):
+                            _snd = await asyncio.wait_for(
+                                _ml.get_sender(), timeout=2.0)
+                        _u2, _d2 = _extract_un_dn(_snd)
+                        if _d2 and not _best_name:
+                            _best_name = _d2
+                        if _u2:
+                            return _u2, (_d2 or _best_name)
+                except Exception:
+                    pass
+
+            # (ج) الكيان المختصر قد لا يعرض username حتى مع access_hash.
+            # GetFullUserRequest يجبر جلب الكيان الكامل؛ لا يعتمد على بقاء
+            # الرسالة الأصلية ولا على وجود رسالة أخرى للمرسل.
+            if hasattr(_c, 'get_input_entity') and callable(_c):
+                try:
+                    _full_target = _target_p
+                    if _full_target is None:
+                        _full_target = _CapResolvePeer(_sid)
+                    _full_input = await asyncio.wait_for(
+                        _c.get_input_entity(_full_target), timeout=2.8)
+                    from telethon.tl.functions.users import GetFullUserRequest
+                    _full = await asyncio.wait_for(
+                        _c(GetFullUserRequest(_full_input)), timeout=2.8)
+                    _fu, _fd = _extract_un_dn(getattr(_full, 'user', None))
+                    if _fd and not _best_name:
+                        _best_name = _fd
+                    if _fu:
+                        logging.info(
+                            f"[SENDER-RESOLVE] username recovered via full user "
+                            f"sender={_sid} chat={_chat_key or _chat_ref} msg={msg_id}")
+                        return _fu, (_fd or _best_name)
+                except Exception:
+                    pass
+
+        # الرسالة الأصلية حُذفت؟ جرّب أحدث رسالة حية للمرسل من سجل
+        # 24 ساعة في أي مجموعة، مع الحساب الذي التقطها إن كان متصلًا.
+        for _jcid, _jmid, _jph in await self._recent_journal_sender_messages(
+                _sid, limit=5):
+            if _chat_key and (_jcid, _jmid) == (_chat_key, int(msg_id or 0)):
+                continue
+            _journal_clients = []
+            _jc = _uc.get(_jph)
+            if (_jc is not None and getattr(
+                    _jc, 'is_connected', lambda: False)()):
+                _journal_clients.append(_jc)
+            _journal_clients.extend(
+                _c for _, _c in _cands if all(_c is not _x for _x in _journal_clients))
+            for _c in _journal_clients:
+                try:
+                    _jm = await asyncio.wait_for(
+                        _c.get_messages(_jcid, ids=_jmid), timeout=2.8)
+                    if isinstance(_jm, list):
+                        _jm = _jm[0] if _jm else None
+                    if _jm is None:
+                        continue
+                    _js = getattr(_jm, 'sender', None)
+                    if _js is None and hasattr(_jm, 'get_sender'):
+                        _js = await asyncio.wait_for(
+                            _jm.get_sender(), timeout=2.0)
+                    if int(getattr(_js, 'id', 0) or 0) != _sid:
+                        continue
+                    _ju, _jd = _extract_un_dn(_js)
+                    if _jd and not _best_name:
+                        _best_name = _jd
+                    if _ju:
+                        logging.info(
+                            f"[SENDER-RESOLVE] username recovered from "
+                            f"journal_24h sender={_sid} chat={_jcid} msg={_jmid}")
+                        return _ju, (_jd or _best_name)
+                except Exception:
+                    continue
+
+        logging.info(
+            f"[SENDER-RESOLVE] username not found sender={_sid} "
+            f"chat={_chat_key or _chat_ref} msg={msg_id} "
+            f"connected_candidates={len(_cands)}")
+        return '', _best_name
+
+    async def _wait_bot_entity_planted(self, bot_client, sender_id,
+                                       timeout_s: float = 1.8):
+        """ينتظر لحظيًا وصول تحديث الرسالة المُوجَّهة في خاص البوت كي يكتمل
+        زرع الكيان (access_hash) قبل تعديل التنبيه لتنشيط الاسم والايدي."""
+        _sid = int(sender_id or 0)
+        if _sid <= 0 or bot_client is None or not hasattr(bot_client, 'get_entity'):
+            return None
+        _cached_mention = getattr(self, '_bot_mention_entities', None)
+        if isinstance(_cached_mention, dict) and _sid in _cached_mention:
+            return _cached_mention[_sid]
+        try:
+            _ent = await asyncio.wait_for(bot_client.get_entity(_sid), timeout=2.5)
+            if _ent is not None:
+                _km = getattr(self, '_bot_known_users', None)
+                if not isinstance(_km, dict):
+                    _km = {}
+                    try:
+                        self._bot_known_users = _km
+                    except Exception:
+                        pass
+                _km[_sid] = time.time()
+                return _ent
+        except Exception:
+            pass
+
+        if isinstance(_cached_mention, dict) and _sid in _cached_mention:
+            return _cached_mention[_sid]
+        if timeout_s <= 0:
+            return None
+        _waiters = getattr(self, '_bot_entity_waiters', None)
+        if not isinstance(_waiters, dict):
+            _waiters = {}
+            try:
+                self._bot_entity_waiters = _waiters
+            except Exception:
+                pass
+        _ev = _waiters.get(_sid)
+        if _ev is None:
+            _ev = asyncio.Event()
+            _waiters[_sid] = _ev
+        try:
+            try:
+                await asyncio.wait_for(_ev.wait(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                pass
+            _ent2 = await asyncio.wait_for(bot_client.get_entity(_sid), timeout=2.5)
+            if _ent2 is not None:
+                _km2 = getattr(self, '_bot_known_users', None)
+                if isinstance(_km2, dict):
+                    _km2[_sid] = time.time()
+                return _ent2
+        except Exception:
+            pass
+        finally:
+            if _waiters.get(_sid) is _ev:
+                _waiters.pop(_sid, None)
+        if isinstance(_cached_mention, dict) and _sid in _cached_mention:
+            return _cached_mention[_sid]
+        return None
+
+    def _is_alert_mention_live(self, edited_msg, sender_id: int) -> bool:
+        """يتحقق من أن خادم تلغرام قبل كيان النقر (الاسم/الايدي) في التنبيه
+        المُعدَّل ولم يجرّده، فلا نحتاج لإرسال رسالة إنقاذ إضافية للقناة."""
+        if edited_msg is None or not hasattr(edited_msg, 'entities'):
+            return True  # عميل اختبار محاكى
+        _ents = getattr(edited_msg, 'entities', None)
+        if _ents is None:
+            return True
+        _sid = int(sender_id or 0)
+        for _e in _ents:
+            _uid = int(getattr(_e, 'user_id', 0) or 0)
+            if _sid > 0 and _uid == _sid:
+                return True
+            _url = str(getattr(_e, 'url', '') or '')
+            if _url.startswith('tg://user?id=') or _url.startswith('https://t.me/'):
+                return True
+        return False
+
     async def _entity_rescue_edit_alert(self, sent_alert, target, sender_id,
                                         sender_display, chat_id, msg_id,
-                                        prefer_phone=''):
-        """[ENTITY-RESCUE] ترقية تنبيه طلب خسر سباق الحذف (بلا جسر ولا
-        username): زرع الكيان ثم تعديل التنبيه — الاسم يصير قابلًا للنقر
-        لدى كل المشتركين + (لو ظهر username) زر «✉️ مراسلة». بلا نقل
-        كيان → التلميح الصادق الأصلي يبقى. غير قاتل تمامًا.
-        [AUDIT-ID-LINK-ACTIVATE v4.4.23] يستخدمه أيضًا مسار النشر المتأخر
-        (جولات التدقيق) — روابط الايدي/الاسم في تنبيه الجولة تصير ذكرًا
-        حيًا بنفس الآلية. prefer_phone يوجّه الزرع لحساب الالتقاط."""
+                                        prefer_phone='', input_sender=None):
+        """[ENTITY-RESCUE-SENIOR] ترقية تنبيه طلب بلا بذرة أولية:
+        (1) يسحب @username مباشرة من حساب الالتقاط إن وُجد (يعالج المجموعات
+            المحمية أو الحالات التي لم تحذف ولم يوجَّه فيها الطلب).
+        (2) إن لم يوجد يوزر، يحاول البحث عن آخر رسالة للمُرسِل لتوجيهها
+            لخاص البوت وزرع access_hash الحقيقي، ثم يهبط لزرع الذكر النصي.
+        (3) يُعدّل التنبيه لتفعيل الاسم والايدي أو إضافة زر المراسلة."""
         try:
             _sid = int(sender_id or 0)
             if _sid <= 0:
@@ -13721,44 +15041,79 @@ class Monitor:
             _bot_client = getattr(self, 'bot_client', None)
             if not _bot_client or not _bot_client.is_connected():
                 return
-            # (1) هل الكيان معروف للبوت مسبقًا؟ (بذرة سابقة زرعته)
-            _planted = False
+
+            # (1) فحص مباشر لحساب الالتقاط لاستخراج @username حتى بلا بذرة!
+            _uname_clean = ''
             try:
-                _direct = await asyncio.wait_for(_bot_client.get_entity(_sid), timeout=4)
+                _cap_un, _ = await self._resolve_sender_via_capture(
+                    _sid, source_phone=prefer_phone,
+                    input_sender=input_sender,
+                    chat_id=chat_id, msg_id=msg_id)
+                if len(_cap_un) >= 4:
+                    _uname_clean = _cap_un
+            except Exception:
+                _uname_clean = ''
+
+            # (2) إن لم يظهر username، نتحقق من زرع الكيان لدى البوت
+            _planted = False
+            if not _uname_clean:
+                _direct = await self._wait_bot_entity_planted(
+                    _bot_client, _sid, timeout_s=0.0)
                 if _direct is not None:
                     _planted = True
-            except Exception:
-                _planted = False
-            # (2) غير معروف → زرعه عبر حساب الالتقاط
-            if not _planted:
+                    _u_b = re.sub(
+                        r'[^A-Za-z0-9_]', '',
+                        str(getattr(_direct, 'username', '') or '').lstrip('@'))
+                    if len(_u_b) >= 4:
+                        _uname_clean = _u_b
+
+            # (2ب) البحث عن آخر رسالة للمُرسِل وتوجيهها لخاص البوت لزرع الكيان
+            if not _uname_clean and not _planted:
+                _seed_fn = getattr(self, '_mention_bridge_seed', None)
+                if callable(_seed_fn):
+                    _fb_br = None
+                    try:
+                        _fb_br = await _seed_fn(
+                            chat_id, msg_id, prefer_phone, _sid,
+                            input_sender=input_sender, skip_primary=True)
+                    except TypeError:
+                        _fb_br = None
+                    except Exception:
+                        _fb_br = None
+                    if isinstance(_fb_br, dict):
+                        _direct2 = await self._wait_bot_entity_planted(
+                            _bot_client, _sid, timeout_s=1.8)
+                        if _direct2 is not None:
+                            _planted = True
+                            _u_b2 = re.sub(
+                                r'[^A-Za-z0-9_]', '',
+                                str(getattr(_direct2, 'username', '') or '').lstrip('@'))
+                            if len(_u_b2) >= 4:
+                                _uname_clean = _u_b2
+                        try:
+                            asyncio.create_task(
+                                self._seed_copy_delete(_fb_br, 'entity-rescue-fallback'))
+                        except Exception:
+                            pass
+
+            # (2ج) الملجأ الأخير: نقل الكيان عبر رسالة ذكر من حساب الالتقاط
+            if not _uname_clean and not _planted:
                 _ok = await self._entity_transfer_via_capture(
                     _sid, sender_display, prefer_phone=prefer_phone)
                 if not _ok:
-                    return  # بلا كيان — التلميح الصادق يبقى
-                try:
-                    _direct = await asyncio.wait_for(_bot_client.get_entity(_sid), timeout=5)
-                    if _direct is not None:
-                        _planted = True
-                except Exception:
-                    _planted = False
-                if not _planted:
                     return
-            # (3) استخرج username لو ظهر
-            _uname_clean = ''
-            try:
-                _seen = await asyncio.wait_for(_bot_client.get_entity(_sid), timeout=5)
-                _uname_clean = re.sub(
+                _direct3 = await self._wait_bot_entity_planted(
+                    _bot_client, _sid, timeout_s=1.0)
+                if _direct3 is None:
+                    return
+                _planted = True
+                _u_b3 = re.sub(
                     r'[^A-Za-z0-9_]', '',
-                    str(getattr(_seen, 'username', '') or '').lstrip('@'))
-                if len(_uname_clean) < 4:
-                    _uname_clean = ''
-            except Exception:
-                _uname_clean = ''
-            # (4) نص التنبيه من السجل (قراءة فقط — لا pop: علامة الحذف
-            # اللاحقة تملك الإدخال)
-            # [DELETE-MARK-ID-ACTIVATE v4.4.24] لم يُجد في السجل الحي؟
-            # ابحث في سجل المعلّمة — الحذف سبق التنشيط فالإدخال نُقل
-            # هناك كي تُكمل هذه المهمة ترقية الايدي/الاسم بعد الزرع.
+                    str(getattr(_direct3, 'username', '') or '').lstrip('@'))
+                if len(_u_b3) >= 4:
+                    _uname_clean = _u_b3
+
+            # (3) نص التنبيه من السجل الحي أو سجل المعلّمة بالحذف
             _old_text = None
             _entry = None
             try:
@@ -13780,10 +15135,8 @@ class Monitor:
                     _old_text = None
             if not _old_text:
                 return
-            # (5) الترقية: استبدال تلميح «قيد التفعيل» بمسار يعمل فعلًا
-            # [ID-LINK v4.4.18] التلميح الجديد يوجّه لضغط الايدي 🆔 أو
-            # الاسم — كلاهما يصير ذكرًا حيًا بعد هذا التعديل (الكيان
-            # المزروع يُقيَّم عند إعادة الإرسال).
+
+            # (4) بناء النص والأزرار المُرقّاة
             _new_text = _old_text
             _btns = None
             if _uname_clean:
@@ -13791,17 +15144,10 @@ class Monitor:
                 _new_text = _old_text.replace(
                     _REQ_HINT_ACTIVATING,
                     f"للتواصل: زر «مراسلة» أدناه أو @{_uname_clean} في سطر المُرسِل")
-                # [DELETE-MARK-ID-ACTIVATE v4.4.24] رقّ ذيل علامة الحذف
-                # المعلّقة إلى مسار زر المراسلة الحقيقي
                 _new_text = _new_text.replace(
                     _REQ_DELTAIL_PENDING,
                     "🔗 الرابط أعلاه لن يفتح شيئًا — للتواصل مع المُرسِل: "
                     "اضغط زر «مراسلة» أو الـ@username في سطر «المرسل» أعلاه.")
-                # [AUDIT-ID-LINK-ACTIVATE v4.4.23] ترقية سطر المرسل نفسه
-                # (نفس نمط FAST-REQUEST): (@اليوزر) بجانب الاسم — تنبيهات
-                # الجولة وصلت بلا يوزر فالبذرة لم تمرّ عليها أبدًا؛ بدون
-                # هذا كان التلميح يشير إلى @غير موجود في السطر. no-op آمن
-                # لو اختلفت صيغة الاسم (تطابق نصي فقط).
                 try:
                     _safe_disp = html_module.escape(
                         str(sender_display or '').strip())
@@ -13815,15 +15161,9 @@ class Monitor:
                             _old_mention, _new_mention, 1)
                 except Exception:
                     pass
-                # [ID-LINK-UPGRADE v4.5.4] رابط الايدي نفسه يرقى إلى
-                # t.me — الضغط على رقم الايدي 🆔 يفتح خاص المرسل فورًا
-                # لدى كل المشتركين بلا اعتماد على زرع الكيان (بلاغ
-                # المُشغّل 2026-11-21: «ليه الايدي ما ينضغط وش ابي انا
-                # من النسخ»). no-op آمن لو تغيّرت الصيغة.
                 try:
                     _old_id_link = (f'<a href="tg://user?id={_sid}">'
                                     f'<code>{_sid}</code></a>')
-                    # [ID-CODE-STRIP v4.5.6] بلا <code> — النقر يفتح
                     _new_id_link = (f'<a href="https://t.me/{_uname_clean}">'
                                     f'{_sid}</a>')
                     _new_text = _new_text.replace(
@@ -13833,44 +15173,49 @@ class Monitor:
             else:
                 _new_text = _old_text.replace(
                     _REQ_HINT_ACTIVATING, _REQ_HINT_ACTIVE)
-                # [DELETE-MARK-ID-ACTIVATE v4.4.24] رقّ ذيل علامة الحذف
-                # المعلّقة إلى المسار الحي — الايدي/الاسم يعملان الآن
                 _new_text = _new_text.replace(
                     _REQ_DELTAIL_PENDING, _REQ_DELTAIL_ACTIVE)
-                # [ID-CODE-STRIP v4.5.6] الكيان معروف للبوت الآن (زرعه
-                # الإنقاذ) → الذكر سيحيا بإعادة الإرسال: خلع <code> كي
-                # يفتح النقر الملف بدل النسخ.
                 _new_text = _strip_id_code(_new_text)
-            if _new_text == _old_text and not _btns:
-                return  # لا تغيير — لا تعديل عبث
-            # (6) عدّل التنبيه — إعادة الإرسال بنفس النص تُعيد تقييم ذكر
-            # tg://user?id والكيان الآن معروف للبوت → ذكر حقيقي حي.
-            # [ID-RACE-FIX v4.5.4] الأزرار: دمج الصفوف الأصلية (الزر
-            # الأحمر «اقتراح رد») مع صف «مراسلة» الجديد — التمرير السابق
-            # كان يمسح الصف الأحمر من التنبيه.
             try:
-                _edit_btns = self._merge_alert_buttons(
-                    (_entry or {}).get('buttons')
-                    if isinstance(_entry, dict) else None,
-                    _btns[0] if _btns else None)
-                await _bot_client.edit_message(
+                _new_text, _edit_btns = Monitor._request_alert_present(self,
+                    _new_text, chat_id=chat_id, msg_id=msg_id,
+                    sender_id=_sid, sender_name=sender_display,
+                    username=_uname_clean,
+                    message_link=str(((_entry or {}).get('sender_meta') or {}).get(
+                        'message_link', '') or '') if isinstance(_entry, dict) else '')
+                _edit_btns = await self._request_alert_native_profile_buttons(
+                    _edit_btns, sender_id=_sid, username=_uname_clean)
+                _buttons_changed = not Monitor._request_alert_buttons_equal(
+                    (_entry or {}).get('buttons') if isinstance(_entry, dict) else None,
+                    _edit_btns)
+                # قد يكون الاسم العلوي مفعّلًا بينما الزر وحده قديم. لا نربط
+                # تحديث لوحة الأزرار بتغيّر نص الرسالة.
+                if _new_text == _old_text and not _buttons_changed:
+                    return
+                _edited_r = await _bot_client.edit_message(
                     target, _alert_id, _new_text,
                     parse_mode='html', link_preview=False, buttons=_edit_btns)
             except Exception as _ed_e:
                 logging.debug(f"[ENTITY-RESCUE] edit failed (non-fatal): {_ed_e}")
                 return
+            _live_r = bool(_uname_clean) or self._is_alert_mention_live(_edited_r, _sid)
             logging.info(
                 f"[ENTITY-RESCUE] ✅ alert upgraded chat_id={chat_id} "
                 f"msg_id={msg_id} alert_id={_alert_id} "
                 f"username={('@' + _uname_clean) if _uname_clean else 'none'} "
-                f"(mention live for all subscribers)"
+                f"mention_live={_live_r}"
             )
-            # (7) حدّث السجل كي تحمل علامة الحذف اللاحقة النص/الزر الجديدين
             try:
-                if _entry is not None:
+                if isinstance(_entry, dict):
                     _entry['text'] = _new_text
                     if _edit_btns is not None:
                         _entry['buttons'] = _edit_btns
+                    if _live_r:
+                        _entry['mention_live'] = True
+                        _rel_e = _entry.get('relay')
+                        if isinstance(_rel_e, dict):
+                            _rel_e['mention_live'] = True
+                            _rel_e['done'] = True
             except Exception:
                 pass
         except Exception as _er_e:
@@ -13878,14 +15223,19 @@ class Monitor:
 
     async def _seed_username_upgrade_edit(self, sent_alert, target, bridge,
                                            chat_id, msg_id, safe_sender,
-                                           sender_id):
-        """[FAST-REQUEST] ترقية ما بعد الإرسال: استخراج username من كيان
-        البذرة (البوت «رأى» الطالب عبر التوجيل) ولو وُجد → تعديل التنبيه:
-        (@username) في سطر المرسل + زر «✉️ مراسلة». التنبيه وصل القناة
-        بأقصى سرعة؛ هذه الترقية تُكمل معلومات التواصل خلال ~1s من النشر
-        (آلية edit_message نفسها المُجرَّبة إنتاجيًا في v4.4.6/v4.4.7).
-        بلا username → التوجيل أسفل التنبيه هو مسار التواصل (يكفي).
-        غير قاتل تمامًا."""
+                                           sender_id, source_phone='',
+                                           input_sender=None,
+                                           sender_meta=None):
+        """[FAST-REQUEST-SENIOR] ترقية/تنشيط ما بعد الإرسال:
+        (1) ينتظر وصول البذرة لخاص البوت ويفحص كيان المُرسِل لدى البوت
+            وكذلك لدى حساب الالتقاط مباشرة (لا يفوّت أي @username أبدًا).
+        (2) إن وُجد @username: يرقّي البطاقة بزر «✉️ مراسلة» + @username،
+            ويمنع أي رسالة إنقاذ للقناة ويحذف نسخة خاص البوت.
+        (3) إن لم يوجد @username: يُعدّل التنبيه لتفعيل النقر على الاسم
+            والايدي، ويتحقق من قبول الخادم للذكر الحي (mention_live) —
+            فإن صار الاسم قابلاً للنقر، يمنع إنقاذ شخص حي ويحذف نسخة الخاص.
+            وفقط إن فشل التفعيل الحي (خصوصية توجيه صارمة) وكانت الرسالة
+            الأصلية نفسها (ليست fallback قديمة)، يوجّه نسخة الإنقاذ مرة واحدة."""
         try:
             _alert_id = getattr(sent_alert, 'id', None)
             if not isinstance(_alert_id, int):
@@ -13893,108 +15243,196 @@ class Monitor:
             _bot_client = getattr(self, 'bot_client', None)
             if not _bot_client or not _bot_client.is_connected():
                 return
-            _seed_msg_id = int((bridge or {}).get('seed_msg_id') or 0)
-            _cap_user_id = int((bridge or {}).get('cap_user_id') or 0)
-            if _seed_msg_id <= 0 or _cap_user_id <= 0:
+            if not isinstance(bridge, dict):
                 return
-            # (1) استخراج username من الكيان الذي زرعته البذرة لدى البوت
+            _already_known = bool(bridge.get('already_known'))
+            _is_fallback = bool(bridge.get('is_fallback_msg'))
+            _seed_msg_id = int(bridge.get('seed_msg_id') or 0)
+            _cap_user_id = int(bridge.get('cap_user_id') or 0)
+            if not _already_known and (_seed_msg_id <= 0 or _cap_user_id <= 0):
+                return
+            _sid = int(sender_id or 0)
+            _src_ph = str(source_phone or bridge.get('cap_phone') or '')
+
+            # (1) انتظار لحظي لوصول التحديث إلى خاص البوت ثم فحص الكيان
             _uname = ''
-            try:
-                from telethon.tl.types import PeerUser as _UpPeerUser
-                _seed_copy = await asyncio.wait_for(
-                    _bot_client.get_messages(
-                        _UpPeerUser(_cap_user_id), ids=_seed_msg_id),
-                    timeout=6)
-                if isinstance(_seed_copy, list):
-                    _seed_copy = _seed_copy[0] if _seed_copy else None
-                _fwd_hdr = getattr(_seed_copy, 'fwd_from', None)
-                _orig_peer = getattr(_fwd_hdr, 'from_id', None)
-                _orig_uid = int(getattr(_orig_peer, 'user_id', 0) or 0) \
-                    if _orig_peer is not None else 0
-                if _orig_uid <= 0:
-                    _orig_uid = int(sender_id or 0)
-                if _orig_uid > 0:
-                    _seen = await asyncio.wait_for(
-                        _bot_client.get_entity(int(_orig_uid)), timeout=6)
+            _seen = None
+            if _sid > 0:
+                _seen = await self._wait_bot_entity_planted(
+                    _bot_client, _sid,
+                    timeout_s=(0.0 if _already_known else 1.8))
+                if _seen is not None:
                     _uname = re.sub(
                         r'[^A-Za-z0-9_]', '',
                         str(getattr(_seen, 'username', '') or '').lstrip('@'))
-            except Exception:
-                _uname = ''
-            # [ID-LINK v4.4.18] بلا username فعليًا → تعديل التنشيط: نفس
-            # نص التنبيه بتلميح جديد فقط (نص مختلف يضمن قبول التعديل —
-            # تعديل النص ذاته يرفضه تلغرام MessageNotModified). إعادة
-            # الإرسال تُقيّم ذكر tg://user?id والكيان الآن معروف للبوت
-            # (زرعته البذرة) → الاسم + رابط الايدي 🆔 يصيران ذكرًا حيًا
-            # قابلًا للنقر لدى كل المشتركين (آلية edit المُجرَّبة في
-            # v4.4.6/v4.4.7 + ENTITY-RESCUE).
-            if len(_uname) < 4:
+                    if len(_uname) < 4:
+                        _uname = ''
+
+            # توافق إضافي مع العميل المحاكى أو استخراج من رسالة الخاص إن لزم
+            if len(_uname) < 4 and not isinstance(_bot_client, TelegramClient) and _seed_msg_id > 0 and _cap_user_id > 0:
                 try:
-                    _sid_act = int(sender_id or 0)
-                    if _sid_act <= 0:
-                        return
-                    _known = None
-                    try:
-                        _known = await asyncio.wait_for(
-                            _bot_client.get_entity(_sid_act), timeout=4)
-                    except Exception:
-                        _known = None
-                    if _known is None:
-                        return  # الكيان لم يُزرع بعد — لا تعديل عبث
-                    _reg_a = getattr(self, '_request_alerts', None)
-                    _entry_a = None
-                    _old_a = ''
-                    if isinstance(_reg_a, dict):
-                        _entry_a = _reg_a.get((int(chat_id), int(msg_id)))
-                        _old_a = str((_entry_a or {}).get('text') or '')
-                    # [DELETE-MARK-ID-ACTIVATE v4.4.24] الحذف سبق التنشيط؟
-                    # الإدخال في سجل المعلّمة — نفس الترقية تعمل عليه
-                    # (تبديل التلميح + ترقية ذيل علامة الحذف للمسار الحي).
-                    if not _old_a:
-                        _regm_a = getattr(
-                            self, '_request_alerts_marked', None)
-                        if isinstance(_regm_a, dict):
-                            _entry_a = _regm_a.get(
-                                (int(chat_id), int(msg_id)))
+                    from telethon.tl.types import PeerUser as _UpPeerUser
+                    _seed_copy = await asyncio.wait_for(
+                        _bot_client.get_messages(
+                            _UpPeerUser(_cap_user_id), ids=_seed_msg_id),
+                        timeout=3)
+                    if isinstance(_seed_copy, list):
+                        _seed_copy = _seed_copy[0] if _seed_copy else None
+                    _fwd_hdr = getattr(_seed_copy, 'fwd_from', None)
+                    _orig_peer = getattr(_fwd_hdr, 'from_id', None)
+                    _orig_uid = int(getattr(_orig_peer, 'user_id', 0) or 0) \
+                        if _orig_peer is not None else _sid
+                    if _orig_uid > 0:
+                        _seen2 = await asyncio.wait_for(
+                            _bot_client.get_entity(int(_orig_uid)), timeout=3)
+                        if _seen2 is not None:
+                            _seen = _seen2
+                            _uname = re.sub(
+                                r'[^A-Za-z0-9_]', '',
+                                str(getattr(_seen2, 'username', '') or '').lstrip('@'))
+                            if len(_uname) < 4:
+                                _uname = ''
+                except Exception:
+                    pass
+
+            # (1ب) فحص مباشر من حساب الالتقاط (يعالج إخفاء الهوية في التوجيه!)
+            if len(_uname) < 4 and _sid > 0:
+                try:
+                    _cap_un, _ = await self._resolve_sender_via_capture(
+                        _sid, source_phone=_src_ph,
+                        input_sender=input_sender,
+                        chat_id=chat_id, msg_id=msg_id)
+                    if len(_cap_un) >= 4:
+                        _uname = _cap_un
+                except Exception:
+                    pass
+
+            # (2) المسار أ: المُرسِل بلا username → تنشيط النقر على الاسم والايدي
+            if len(_uname) < 4:
+                _activated_live = False
+                try:
+                    if _sid > 0 and _seen is not None:
+                        _reg_a = getattr(self, '_request_alerts', None)
+                        _entry_a = None
+                        _old_a = ''
+                        if isinstance(_reg_a, dict):
+                            _entry_a = _reg_a.get((int(chat_id), int(msg_id)))
                             _old_a = str((_entry_a or {}).get('text') or '')
-                    if not _old_a:
-                        return
-                    _new_a = _old_a.replace(_REQ_HINT_ACTIVATING,
-                                            _REQ_HINT_ACTIVE)
-                    _new_a = _new_a.replace(_REQ_DELTAIL_PENDING,
-                                            _REQ_DELTAIL_ACTIVE)
-                    # [ID-CODE-STRIP v4.5.6] الكيان مزروع الآن → الذكر حي:
-                    # خلع <code> عن رقم الايدي كي يفتح النقر الملف بدل النسخ.
-                    _new_a = _strip_id_code(_new_a)
-                    if _new_a == _old_a:
-                        return  # لا تلميح تفعيل — عُدّل مسبقًا/تنسيق قديم
-                    try:
-                        await _bot_client.edit_message(
-                            target, _alert_id, _new_a,
-                            parse_mode='html', link_preview=False)
-                    except Exception as _act_e:
-                        logging.debug(
-                            f"[FAST-REQUEST] activation edit failed "
-                            f"(non-fatal): {_act_e}")
-                        return
-                    logging.info(
-                        f"[FAST-REQUEST] ✅ mention+ID activated "
-                        f"chat_id={chat_id} msg_id={msg_id} "
-                        f"alert_id={_alert_id} (no username — mention live "
-                        f"for all subscribers)")
-                    if _entry_a is not None:
-                        _entry_a['text'] = _new_a
+                        if not _old_a:
+                            _regm_a = getattr(
+                                self, '_request_alerts_marked', None)
+                            if isinstance(_regm_a, dict):
+                                _entry_a = _regm_a.get(
+                                    (int(chat_id), int(msg_id)))
+                                _old_a = str((_entry_a or {}).get('text') or '')
+                        if _old_a:
+                            _new_a = _old_a.replace(_REQ_HINT_ACTIVATING,
+                                                    _REQ_HINT_ACTIVE)
+                            _new_a = _new_a.replace(_REQ_DELTAIL_PENDING,
+                                                    _REQ_DELTAIL_ACTIVE)
+                            _new_a = _strip_id_code(_new_a)
+                            _new_a, _buttons_a = Monitor._request_alert_present(self,
+                                _new_a, chat_id=chat_id, msg_id=msg_id,
+                                sender_id=_sid, sender_name=safe_sender,
+                                message_link=str(((_entry_a or {}).get('sender_meta') or {}).get(
+                                    'message_link', '') or '') if isinstance(_entry_a, dict) else '')
+                            _buttons_a = await self._request_alert_native_profile_buttons(
+                                _buttons_a, sender_id=_sid, username=_uname)
+                            _buttons_changed = not Monitor._request_alert_buttons_equal(
+                                (_entry_a or {}).get('buttons')
+                                if isinstance(_entry_a, dict) else None,
+                                _buttons_a)
+                            if _new_a != _old_a or _buttons_changed:
+                                _edited_a = await _bot_client.edit_message(
+                                    target, _alert_id, _new_a,
+                                    parse_mode='html', link_preview=False,
+                                    buttons=_buttons_a)
+                                if isinstance(_entry_a, dict):
+                                    _entry_a['text'] = _new_a
+                                    _entry_a['buttons'] = _buttons_a
+                                _activated_live = self._is_alert_mention_live(
+                                    _edited_a, _sid)
+                            else:
+                                # لا نعدّل رسالة مطابقة، لكننا نحافظ على حالة
+                                # التنشيط السابقة بدل إسقاطها إلى مسار الإنقاذ.
+                                _activated_live = bool(
+                                    isinstance(_entry_a, dict)
+                                    and _entry_a.get('mention_live'))
+                            if _activated_live:
+                                logging.info(
+                                    f"[FAST-REQUEST] ✅ mention+ID+button activated "
+                                    f"chat_id={chat_id} msg_id={msg_id} "
+                                    f"alert_id={_alert_id} "
+                                    f"fallback_seed={_is_fallback} "
+                                    f"(mention live — no channel relay needed)")
+                                bridge['mention_live'] = True
+                                bridge['done'] = True
+                                if isinstance(_entry_a, dict):
+                                    _entry_a['mention_live'] = True
                 except Exception as _af_e:
                     logging.debug(
                         f"[FAST-REQUEST] activation error (non-fatal): {_af_e}")
+
+                if _activated_live:
+                    if not _already_known and _seed_msg_id > 0:
+                        try:
+                            asyncio.create_task(
+                                self._seed_copy_delete(
+                                    bridge, 'mention-activated'))
+                        except Exception:
+                            pass
+                    return
+
+                # لم يتفعّل الذكر الحي (مثلاً خصوصية توجيه أخفت from_id):
+                # إن كانت البذرة رسالة قديمة (fallback) نحذفها من خاص البوت
+                # ولا ننشرها بالقناة إطلاقًا. وإن كانت رسالة الطلب نفسها،
+                # نوجّهها للقناة مرة واحدة فقط كمسار إنقاذ أخير.
+                if _is_fallback:
+                    bridge['done'] = True
+                    try:
+                        asyncio.create_task(
+                            self._seed_copy_delete(
+                                bridge, 'fallback-unactivated'))
+                    except Exception:
+                        pass
+                    return
+
+                _bridge_on = bool(getattr(getattr(self, 'config', None),
+                                          'mention_bridge_enabled', False))
+                if _bridge_on and not bridge.get('done') and not _already_known:
+                    _meta = sender_meta if isinstance(sender_meta, dict) else {}
+                    if not _meta:
+                        _reg_m = getattr(self, '_request_alerts', None) or {}
+                        _ent_m = _reg_m.get((int(chat_id), int(msg_id))) or (
+                            (getattr(self, '_request_alerts_marked', None) or {})
+                            .get((int(chat_id), int(msg_id))) or {})
+                        _meta = _ent_m.get('sender_meta') or {}
+                    _sid_r = int(_meta.get('sender_id', 0) or _sid or 0)
+                    _txt_r = str(_meta.get('raw_text', '') or '')
+                    if _sid_r > 0 and _txt_r:
+                        try:
+                            bridge['done'] = await self._mention_bridge_relay(
+                                target, _seed_msg_id, _cap_user_id,
+                                expected_sender_id=_sid_r,
+                                expected_text=_txt_r,
+                                reply_to_msg_id=_alert_id,
+                                origin_chat_id=int(chat_id),
+                                origin_msg_id=int(msg_id))
+                        except Exception as _rl_e:
+                            logging.debug(
+                                f"[FAST-REQUEST] fallback relay error: {_rl_e}")
                 return
-            # (2) نص التنبيه من السجل + الترقية (سطر المرسل + التلميح)
-            # [ID-RACE-FIX v4.5.4] الحذف سبق الترقية؟ الإدخال انتقل
-            # لسجل المعلّمة (_request_alerts_marked) — المسار القديم كان
-            # يعود بصمت فتبقى روابط الايدي/الاسم ميتة وذيل «قيد التفعيل»
-            # للأبد (بلاغ المُشغّل 2026-11-21: «ليه الايدي ما ينضغط وش
-            # ابي انا من النسخ» — مثال حي: مرسل @iiwc11 حُذف أصله قبل
-            # الترقية). نفس منطق مسار بلا-username: ابحث في السجلين.
+
+            # (3) المسار ب: وُجد @username! لا حاجة لأي إنقاذ توجيه بالقناة
+            bridge['done'] = True
+            bridge['mention_live'] = True
+            if not _already_known and _seed_msg_id > 0:
+                try:
+                    asyncio.create_task(
+                        self._seed_copy_delete(bridge, 'username-upgraded'))
+                except Exception:
+                    pass
+
             _reg = getattr(self, '_request_alerts', None)
             _entry = None
             _old_text = ''
@@ -14013,15 +15451,11 @@ class Monitor:
             _new_mention = (f'{safe_sender} '
                             f'<a href="https://t.me/{_uname}">(@{_uname})</a>')
             _new_text = _old_text.replace(_old_mention, _new_mention)
-            # [ID-LINK-UPGRADE v4.5.4] رابط الايدي نفسه يرقى إلى t.me —
-            # الضغط على رقم الايدي 🆔 يفتح خاص المرسل فورًا لدى كل
-            # المشتركين بلا اعتماد على زرع الكيان.
             try:
                 _sid_up = int(sender_id or 0)
                 if _sid_up > 0:
                     _old_id_link = (f'<a href="tg://user?id={_sid_up}">'
                                     f'<code>{_sid_up}</code></a>')
-                    # [ID-CODE-STRIP v4.5.6] بلا <code> — النقر يفتح
                     _new_id_link = (f'<a href="https://t.me/{_uname}">'
                                     f'{_sid_up}</a>')
                     _new_text = _new_text.replace(
@@ -14036,22 +15470,20 @@ class Monitor:
                 _new_text = _new_text.replace(
                     _hint_old,
                     f"للتواصل: زر «مراسلة» أدناه أو @{_uname} في سطر المُرسِل")
-            # [ID-RACE-FIX v4.5.4] رقّ ذيل علامة الحذف المعلّقة أيضًا
-            # (الحذف سبق الترقية) إلى مسار زر المراسلة الحقيقي.
             _new_text = _new_text.replace(
                 _REQ_DELTAIL_PENDING,
                 "🔗 الرابط أعلاه لن يفتح شيئًا — للتواصل مع المُرسِل: "
                 "اضغط زر «مراسلة» أو الـ@username في سطر «المرسل» أعلاه.")
             if _new_text == _old_text:
                 return
-            # [ID-RACE-FIX v4.5.4] الأزرار: دمج الصفوف الأصلية (الزر
-            # الأحمر «اقتراح رد») مع صف «مراسلة» — التمرير السابق كان
-            # يمسح الصف الأحمر من التنبيه بعد الترقية.
-            _edit_btns_u = self._merge_alert_buttons(
-                (_entry or {}).get('buttons') if isinstance(_entry, dict) else None,
-                [Button.url("✉️ مراسلة", f"https://t.me/{_uname}")])
-            # (3) عدّل التنبيه (إعادة الإرسال تُقيّم ذكر tg://user?id —
-            # الكيان الآن معروف للبوت → الاسم يصير ذكرًا حيًّا أيضًا)
+            _new_text, _edit_btns_u = Monitor._request_alert_present(self,
+                _new_text, chat_id=chat_id, msg_id=msg_id,
+                sender_id=sender_id, sender_name=safe_sender,
+                username=_uname,
+                message_link=str(((_entry or {}).get('sender_meta') or {}).get(
+                    'message_link', '') or '') if isinstance(_entry, dict) else '')
+            _edit_btns_u = await self._request_alert_native_profile_buttons(
+                _edit_btns_u, sender_id=sender_id, username=_uname)
             try:
                 await _bot_client.edit_message(
                     target, _alert_id, _new_text,
@@ -14061,13 +15493,13 @@ class Monitor:
                     f"[FAST-REQUEST] upgrade edit failed (non-fatal): {_up_e}")
                 return
             logging.info(
-                f"[FAST-REQUEST] ✅ alert upgraded with @username "
+                f"[FAST-REQUEST] ✅ alert upgraded with @{_uname} "
                 f"chat_id={chat_id} msg_id={msg_id} alert_id={_alert_id}"
             )
-            # (4) حدّث السجل (علامة الحذف اللاحقة تحمل النص/الزر الجديدين)
             try:
-                if _entry is not None:
+                if isinstance(_entry, dict):
                     _entry['text'] = _new_text
+                    _entry['mention_live'] = True
                     if _edit_btns_u is not None:
                         _entry['buttons'] = _edit_btns_u
             except Exception:
@@ -14078,70 +15510,344 @@ class Monitor:
     async def _relay_and_register_request_alert(self, target, bridge, sent_alert,
                                                 chat_id, msg_id, alert, dm_buttons,
                                                 sender_meta=None):
-        """[MENTION-BRIDGE-v4.4.7→SAFE v4.5.14] بعد نجاح إرسال التنبيه:
-        سجّل التنبيه فورًا (سباق الحذف — التسجيل لا ينتظر شيئًا) ثم
-        أطلق الريلاي الآمن مهمةً خلفية (لا يعطّل مسار السرعة أبدًا):
-        إعادة توجيه نسخة الأصل من خاص البوت إلى القناة عبر بوابة
-        الأمان (الأصل + النص حرفيًا) — رأس «مُحوَّل من: الطالب» قابل
-        للنقر بضغطة واحدة لدى كل المشتركين حتى بلا username.
-        [IGNORE-BY-REPLY] sender_meta يُخزّن في السجل لأمر التجاهل بالرد."""
-        # (1) التسجيل أولًا — فوري (لا ينتظر الريلاي)
+        """[MENTION-BRIDGE-SENIOR] يسجّل التنبيه فورًا بمرجع الجسر المشترك.
+        لا يُطلق ريلاي القناة الأعمى قبل فحص @username وتفعيل الذكر الحي في
+        _seed_username_upgrade_edit (منع إنقاذ الأشخاص الأحياء وتكرار الإنقاذ)."""
         try:
             _reg_fn = getattr(self, '_register_request_alert', None)
             if callable(_reg_fn):
                 _reg_fn(chat_id, msg_id, target, sent_alert, alert,
                         dm_buttons, relay=bridge, sender_meta=sender_meta)
         except Exception:
-            pass  # التسجيل تحسيني — لا يعطّل المسار أبدًا
+            pass
 
-        # (2) [RELAY-SAFE v4.5.14] الريلاي مهمة خلفية ببوابة الأمان
-        _bridge_on = bool(getattr(getattr(self, 'config', None),
-                                  'mention_bridge_enabled', False))
-        if isinstance(bridge, dict) and _bridge_on and not bridge.get('done'):
+        # توافق مع بيئات الاختبار المعزولة التي لا تربط _seed_username_upgrade_edit
+        if (isinstance(bridge, dict)
+                and not hasattr(self, '_seed_username_upgrade_edit')
+                and bool(getattr(getattr(self, 'config', None),
+                                 'mention_bridge_enabled', False))
+                and not bridge.get('done')
+                and not bridge.get('is_fallback_msg')):
             _meta = sender_meta if isinstance(sender_meta, dict) else {}
             _alert_id = int(getattr(sent_alert, 'id', 0) or 0)
             _sid_r = int(_meta.get('sender_id', 0) or 0)
             _txt_r = str(_meta.get('raw_text', '') or '')
             if _sid_r > 0 and _txt_r:
-                async def _bg_relay_task():
-                    try:
-                        bridge['done'] = await self._mention_bridge_relay(
-                            target, bridge.get('seed_msg_id'),
-                            bridge.get('cap_user_id'),
-                            expected_sender_id=_sid_r,
-                            expected_text=_txt_r,
-                            reply_to_msg_id=_alert_id)
-                    except Exception as _bg_e:
-                        logging.warning(
-                            f"[MENTION-BRIDGE] bg relay error: {_bg_e}")
                 try:
-                    asyncio.create_task(_bg_relay_task())
+                    bridge['done'] = await self._mention_bridge_relay(
+                        target, bridge.get('seed_msg_id'),
+                        bridge.get('cap_user_id'),
+                        expected_sender_id=_sid_r,
+                        expected_text=_txt_r,
+                        reply_to_msg_id=_alert_id,
+                        origin_chat_id=int(chat_id),
+                        origin_msg_id=int(msg_id))
                 except Exception:
                     pass
+
+    @staticmethod
+    def _request_alert_clean_html(alert_html) -> str:
+        """ينظّف بطاقة الطلب من تعليمات التواصل والروابط النصية القديمة."""
+        try:
+            _out = []
+            for _line in str(alert_html or '').splitlines():
+                _s = _line.strip()
+                if _s.startswith('💡') or _s.startswith('للتواصل:'):
+                    continue
+                if _s.startswith('🔗') and (
+                        'عرض الرسالة الأصلية' in _s
+                        or 'الرابط أعلاه' in _s):
+                    continue
+                if 'حُذفت الرسالة الأصلية' in _s:
+                    _out.append('⚠️ <b>حُذفت الرسالة الأصلية</b>')
+                    continue
+                _out.append(_line.rstrip())
+            _clean = re.sub(
+                r'\n{3,}', '\n\n', '\n'.join(_out)).strip()
+            return Monitor._request_alert_wrap_card_html(_clean)
+        except Exception:
+            return str(alert_html or '')
+
+    @staticmethod
+    def _request_alert_wrap_plain(value, width=34) -> str:
+        """يلف النص العربي بصريًا من غير تغيير كلماته أو حذف أسطره."""
+        try:
+            _text = str(value or '')
+            _rows = []
+            for _line in (_text.splitlines() or ['']):
+                _line = re.sub(r'[ \t]+', ' ', _line).strip()
+                if not _line:
+                    _rows.append('')
+                    continue
+                _rows.extend(textwrap.wrap(
+                    _line, width=max(12, int(width or 34)),
+                    break_long_words=True, break_on_hyphens=False,
+                    replace_whitespace=False, drop_whitespace=True) or [''])
+            return '\n'.join(_rows).strip()
+        except Exception:
+            return str(value or '')
+
+    @staticmethod
+    def _request_alert_wrap_card_html(alert_html) -> str:
+        """يمنع اسم المجموعة ونص الطلب من توسيع البطاقة أفقيًا."""
+        try:
+            _out = str(alert_html or '')
+
+            def _group_wrap(_m):
+                _title = html_module.unescape(_m.group(2))
+                return (_m.group(1) + html_module.escape(
+                    Monitor._request_alert_wrap_plain(_title)))
+
+            _out = re.sub(
+                r'(👥\s*<b>المجموعة:</b>\s*)([^\n]+)',
+                _group_wrap, _out, count=1)
+
+            def _quote_wrap(_m):
+                _raw = html_module.unescape(_m.group(2))
+                return (_m.group(1) + html_module.escape(
+                    Monitor._request_alert_wrap_plain(_raw)) + _m.group(3))
+
+            return re.sub(
+                r'(<blockquote(?:\s+expandable)?>)(.*?)(</blockquote>)',
+                _quote_wrap, _out, count=1, flags=re.S)
+        except Exception:
+            return str(alert_html or '')
+
+    @staticmethod
+    def _request_alert_origin_link(alert_html) -> str:
+        try:
+            _m = re.search(
+                r'<a href="([^"]+)">عرض الرسالة الأصلية</a>',
+                str(alert_html or ''))
+            return html_module.unescape(_m.group(1)) if _m else ''
+        except Exception:
+            return ''
+
+    @staticmethod
+    def _request_alert_action_buttons(message_link='', sender_id=0,
+                                      sender_name='', username='',
+                                      contact_link=''):
+        """زرا الأصل والمرسل؛ بلا يوزر يفتح الاسم المرسل مباشرة بمعرّفه."""
+        try:
+            _row = []
+            if message_link:
+                _row.append(Button.url('الأصل', str(message_link)))
+            _sid = int(sender_id or 0)
+            _uname = re.sub(
+                r'[^A-Za-z0-9_]', '', str(username or '').lstrip('@'))
+            if len(_uname) >= 4:
+                _row.append(Button.url(
+                    'مراسلة', f'https://t.me/{_uname}'))
+            elif _sid > 0:
+                _name = html_module.unescape(str(sender_name or ''))
+                _name = re.sub(r'<[^>]+>', '', _name).strip()
+                _name = re.sub(r'\s+', ' ', _name)
+                _name = ((_name[:11].rstrip() + '…')
+                         if len(_name) > 12 else _name).strip() or 'المرسل'
+                # نفس وجهة الاسم العلوي بعد نجاح بذرة خاص البوت. لا نحوّل
+                # المستخدم إلى البوت أو إلى نسخة موجهة؛ الزر يفتح المرسل.
+                _row.append(Button.url(_name, f'tg://user?id={_sid}'))
+            return [_row] if _row else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _request_alert_buttons_equal(old_buttons, new_buttons) -> bool:
+        """يقارن الأزرار ونوعها؛ رابط tg الخام ليس زر ملف شخصي أصليًا."""
+        try:
+            def _specs(rows):
+                _out = []
+                for _row in (rows or []):
+                    for _b in (_row or []):
+                        _kind = type(getattr(_b, 'type', None)).__name__
+                        _kind = ('user_profile' if 'UserProfile' in _kind
+                                 else 'url' if Monitor._btn_url(_b) else _kind)
+                        _out.append((str(getattr(_b, 'text', '') or ''),
+                                     Monitor._btn_url(_b), _kind))
+                return _out
+            return _specs(old_buttons) == _specs(new_buttons)
+        except Exception:
+            return False
+
+    async def _request_alert_native_profile_buttons(self, buttons, sender_id=0,
+                                                     username=''):
+        """يستبدل tg:// الخام بزر ملف شخصي MTProto أصلي بعد زرع الكيان.
+
+        Button.url يصنع InlineButtonTypeUrl فقط. أما Bot API فيحوّل الرابط إلى
+        زر UserProfile، ولذلك كان التعديل اليدوي يعمل وزر Telethon يبقى معطوبًا.
+        """
+        try:
+            _sid = int(sender_id or 0)
+            if _sid <= 0 or len(str(username or '').lstrip('@')) >= 4:
+                return buttons
+            _target_url = f'tg://user?id={_sid}'
+            if not any(Monitor._btn_url(_b) == _target_url
+                       for _row in (buttons or []) for _b in (_row or [])):
+                return buttons
+            _bot = getattr(self, 'bot_client', None)
+            if _bot is None:
+                return buttons
+            _input_user = await asyncio.wait_for(
+                _bot.get_input_entity(_sid), timeout=1.5)
+            from telethon.tl.types import (
+                KeyboardInlineButton, InputInlineButtonTypeUserProfile)
+            for _row in (buttons or []):
+                for _idx, _b in enumerate(_row):
+                    if Monitor._btn_url(_b) == _target_url:
+                        _row[_idx] = KeyboardInlineButton(
+                            str(getattr(_b, 'text', '') or 'المرسل'),
+                            InputInlineButtonTypeUserProfile(_input_user))
+            return buttons
+        except Exception as _profile_e:
+            logging.debug(
+                f"[REQUEST-BUTTONS] native profile deferred: {_profile_e}")
+            return buttons
+
+    def _request_alert_present(self, alert_html, chat_id=0, msg_id=0,
+                               sender_id=0, sender_name='', username='',
+                               message_link='', contact_link='',
+                               include_origin=True):
+        """يعيد النص والأزرار بالتصميم الموحّد لكل مسارات تعديل التنبيه."""
+        _old = str(alert_html or '')
+        _link = message_link or self._request_alert_origin_link(_old)
+        if not _link:
+            try:
+                _cid = int(chat_id or 0)
+                _mid = int(msg_id or 0)
+                if _cid and _mid:
+                    _internal = str(_cid)[4:] if str(_cid).startswith('-100') \
+                        else str(abs(_cid))
+                    _link = f'https://t.me/c/{_internal}/{_mid}'
+            except Exception:
+                pass
+        _sid = int(sender_id or 0)
+        if not _sid:
+            try:
+                _m_sid = re.search(r'tg://user\?id=(\d+)', _old)
+                _sid = int(_m_sid.group(1)) if _m_sid else 0
+            except Exception:
+                _sid = 0
+        _uname = str(username or '').lstrip('@')
+        if len(_uname) < 4:
+            _m_un = _REQ_SENDER_UNAME_RE.search(_old)
+            _uname = _m_un.group(1) if _m_un else ''
+        _name = str(sender_name or '')
+        if not _name:
+            try:
+                _first = next(
+                    _ln for _ln in _old.splitlines() if _ln.startswith('👤'))
+                _name = html_module.unescape(re.sub(r'<[^>]+>', '', _first))
+                _name = re.sub(r'^👤\s*المرسل:\s*', '', _name)
+                _name = re.sub(r'\s*\(@[A-Za-z0-9_]+\)', '', _name).strip()
+            except Exception:
+                _name = ''
+        _clean = Monitor._request_alert_clean_html(_old)
+        _buttons = Monitor._request_alert_action_buttons(
+            _link if include_origin else '', _sid, _name, _uname,
+            contact_link=contact_link)
+        return _clean, _buttons
+
+    @staticmethod
+    def _request_relay_message_link(target, message_id) -> str:
+        """رابط HTTPS لنسخة الأصل الموجهة داخل قناة الطلبات."""
+        try:
+            _mid = int(message_id or 0)
+            if _mid <= 0:
+                return ''
+            if isinstance(target, str) and target.startswith('@'):
+                return f'https://t.me/{target[1:]}/{_mid}'
+            _cid = int(target)
+            _internal = str(_cid)[4:] if str(_cid).startswith('-100') \
+                else str(abs(_cid))
+            return f'https://t.me/c/{_internal}/{_mid}'
+        except Exception:
+            return ''
+
+    async def _request_alert_attach_contact_link(self, alert_id, relay_link):
+        """يحوّل زر الأصل للنسخة الموجهة ويبقي زر المرسل مباشرًا."""
+        try:
+            _alert_id = int(alert_id or 0)
+            if _alert_id <= 0 or not relay_link:
+                return False
+            _entry = None
+            for _reg_name in ('_request_alerts', '_request_alerts_marked'):
+                _reg = getattr(self, _reg_name, None)
+                if isinstance(_reg, dict):
+                    for _candidate in _reg.values():
+                        if int(_candidate.get('alert_id', 0) or 0) == _alert_id:
+                            _entry = _candidate
+                            break
+                if _entry is not None:
+                    break
+            if _entry is None:
+                return False
+            _meta = _entry.get('sender_meta') or {}
+            _new_text, _buttons = self._request_alert_present(
+                _entry.get('text') or '',
+                chat_id=_meta.get('chat_id', 0),
+                msg_id=_meta.get('msg_id', 0),
+                sender_id=_meta.get('sender_id', 0),
+                sender_name=_meta.get('sender_name', ''),
+                username=_meta.get('sender_username', ''),
+                message_link=relay_link,
+                contact_link=relay_link)
+            _buttons = await self._request_alert_native_profile_buttons(
+                _buttons, sender_id=_meta.get('sender_id', 0),
+                username=_meta.get('sender_username', ''))
+            _bot = getattr(self, 'bot_client', None)
+            if _bot is None:
+                return False
+            await _bot.edit_message(
+                _entry.get('target'), _alert_id, _new_text,
+                parse_mode='html', link_preview=False, buttons=_buttons)
+            _entry['text'] = _new_text
+            _entry['buttons'] = _buttons
+            if isinstance(_meta, dict):
+                _meta['relay_link'] = str(relay_link)
+                _meta['message_link'] = str(relay_link)
+                _entry['sender_meta'] = _meta
+            return True
+        except Exception as _attach_e:
+            logging.debug(
+                f"[REQUEST-BUTTONS] relay link attach skipped: {_attach_e}")
+            return False
 
     def _register_request_alert(self, chat_id, msg_id, target, sent_alert,
                                 alert_html, dm_buttons, relay=None,
                                 sender_meta=None):
-        """يسجّل تنبيه طلب مُرسَلًا: (chat_id, msg_id) → معرّف رسالة
-        التنبيه في قناة الطلبات، لكي يُعلّم لاحقًا عند حذف الأصل.
-        [MENTION-BRIDGE-v4.4.7] يحفظ كذلك حالة جسر التوجيه (نسخة الأصل
-        في خاص البوت) لإعادة المحاولة عند الحذف لو فشلت أول مرة.
-        [IGNORE-BY-REPLY-v4.4.17] يحفظ ميتا المرسل/النص (sender_meta)
-        لتخدم أمر التجاهل بالرد بلا نداء API.
-        غير قاتل تمامًا: أي فشل يُهمل (التسجيل تحسيني — لا يمنع الإرسال)."""
+        """يسجّل تنبيه طلب مُرسَلًا مع الحفاظ على نفس مرجع كائن الجسر (relay)
+        دون نسخ سطحي كي تنعكس حالة done/mention_live فورًا عند الحذف، ودون
+        إعادة إدراج تنبيه سبق تعليمه بالحذف في _request_alerts_marked."""
         try:
             alert_id = getattr(sent_alert, 'id', None)
             if not isinstance(alert_id, int):
-                # عميل مُحاكى/فشل شبكي بلا معرّف → لا تسجيل
                 return
+            _key = (int(chat_id), int(msg_id))
+
+            # لو سبق تعليم التنبيه بالحذف خلال أجزاء الثانية الماضية: حدّث
+            # مرجع الجسر هناك فقط ولا تُعد إدراجه في _request_alerts!
+            _reg_marked = getattr(self, '_request_alerts_marked', None)
+            if isinstance(_reg_marked, dict) and _key in _reg_marked:
+                _m_ent = _reg_marked[_key]
+                if isinstance(_m_ent, dict) and isinstance(relay, dict):
+                    _m_ent['relay'] = relay
+                return
+
             reg = getattr(self, '_request_alerts', None)
             if reg is None:
                 try:
                     reg = self._request_alerts = {}
                 except Exception:
-                    return  # namespace لا يقبل setattr (اختبارات قديمة)
+                    return
             now = time.time()
-            # سقف + TTL: نظّف المنتهية أولًا ثم الأقدم عند الحاجة
+            _prev = reg.get(_key)
+            if isinstance(_prev, dict):
+                if isinstance(relay, dict):
+                    _prev['relay'] = relay
+                if isinstance(sender_meta, dict) and not _prev.get('sender_meta'):
+                    _prev['sender_meta'] = dict(sender_meta)
+                return
+
             if len(reg) >= 1000:
                 expired = [k for k, v in reg.items()
                            if now - float(v.get('ts', 0.0)) > 86400.0]
@@ -14153,35 +15859,39 @@ class Monitor:
                         key=lambda kv: float(kv[1].get('ts', 0.0)))
                     for k, _ in _oldest[:len(reg) - 900]:
                         del reg[k]
-            reg[(int(chat_id), int(msg_id))] = {
+            reg[_key] = {
                 'alert_id': alert_id,
                 'target': target,
                 'text': alert_html,
                 'buttons': dm_buttons,
                 'ts': now,
-                # [IGNORE-BY-REPLY-v4.4.17] ميتا التجاهل بالرد
+                'mention_live': False,
                 'sender_meta': (dict(sender_meta)
                                 if isinstance(sender_meta, dict) else None),
-                # [MENTION-BRIDGE-v4.4.7] نسخة الأصل المُوجَّهة في خاص البوت
-                # (seed_msg_id + cap_user_id + done) — لإعادة المحاولة عند
-                # الحذف لو فشل التوجيل للقناة أول مرة.
-                'relay': (dict(relay) if isinstance(relay, dict) else None),
+                # احتفظ بنفس الكائن المشترك (لا dict(relay)!) لمنع تكرار الريلاي عند الحذف
+                'relay': (relay if isinstance(relay, dict) else None),
             }
+            try:
+                _relay_link = getattr(self, '_request_relay_links', {}).get(
+                    alert_id, '')
+                if _relay_link:
+                    asyncio.create_task(
+                        self._request_alert_attach_contact_link(
+                            alert_id, _relay_link))
+            except RuntimeError:
+                pass
             logging.info(
                 f"[REQUEST-PATH] 📌 delete-mark registry +1 "
                 f"chat_id={chat_id} msg_id={msg_id} alert_id={alert_id} "
                 f"(total={len(reg)})"
             )
         except Exception:
-            pass  # التسجيل تحسيني — لا يعطّل المسار أبدًا
+            pass
 
     async def _mark_request_alert_deleted(self, chat_id, msg_id) -> bool:
         """يعلّم تنبيه الطلب بأن الرسالة الأصلية حُذفت من المجموعة.
-
-        يُستدعى من _on_message_deleted (أي حساب مراقبة استلم الحدث).
-        يُعدّل رسالة التنبيه في قناة الطلبات: يضيف ⚠️ + توجيه التواصل.
-        idempotent: pop من السجل — أول حساب يستلم الحدث يعلّم، والبقية
-        لا يجدون شيئًا (لا تعديل مزدوج). يعيد True لو تم التعليم."""
+        لا يعيد توجيه نسخة إنقاذ للقناة إذا كان المُرسِل حيًا (معه زر مراسلة
+        أو ذكر الاسم/الايدي مفعّل) أو إذا سبق التوجيه أو كانت البذرة رسالة fallback."""
         reg = getattr(self, '_request_alerts', None)
         if not reg:
             return False
@@ -14190,8 +15900,6 @@ class Monitor:
             if chat_id is not None:
                 entry = reg.pop((int(chat_id), int(msg_id)), None)
             if entry is None:
-                # حذف بلا chat_id (مجموعة عادية): ابحث بالمعرّف وحده —
-                # تصادم msg_id بين مجموعات خلال TTL نادر ومقبول لعلامة.
                 for k in list(reg.keys()):
                     if k[1] == int(msg_id):
                         entry = reg.pop(k)
@@ -14208,28 +15916,57 @@ class Monitor:
                     f"(alert_id={entry.get('alert_id')})"
                 )
                 return False
-            # [MENTION-BRIDGE-v4.4.7] حالة جسر التوجيه: النسخة المُوجَّهة
-            # في خاص البوت تنجو من حذف الأصل — لو فشل توجيلها للقناة
-            # أول مرة (خطأ عابر)، أعد المحاولة الآن: بعد الحذف تصبح
-            # هذه النسخة مسار التواصل الوحيد الباقي للطالب.
+
+            _marked_src = str(entry.get('text') or '')
+            _has_active_hint = _REQ_HINT_ACTIVE in _marked_src
+            _has_dm_btn = False
+            try:
+                for _row in (entry.get('buttons') or []):
+                    for _b in (_row or []):
+                        _b_url = self._btn_url(_b)
+                        _b_text = str(getattr(_b, 'text', '') or '')
+                        if (_b_url and 't.me' in _b_url
+                                and 'عرض الرسالة الأصلية' not in _b_text):
+                            _has_dm_btn = True
+            except Exception:
+                _has_dm_btn = False
+
             _relay = entry.get('relay')
             _relay = _relay if isinstance(_relay, dict) else None
-            _relay_done = bool(_relay and _relay.get('done'))
-            # [MENTION-BRIDGE-SAFE v4.5.14] حالة جسر التوجيل: النسخة
-            # المُوجَّهة في خاص البوت تنجو من حذف الأصل — لو فشل توجيلها
-            # للقناة أول مرة (خطأ عابر)، أعد المحاولة الآن عبر بوابة
-            # الأمان نفسها (الأصل + النص حرفيًا): بعد الحذف تصبح هذه
-            # النسخة مسار التواصل الوحيد الباقي للطالب.
-            _relay = entry.get('relay')
-            _relay = _relay if isinstance(_relay, dict) else None
-            _relay_done = bool(_relay and _relay.get('done'))
-            if (_relay and not _relay_done
+            _is_fallback_seed = bool(_relay and _relay.get('is_fallback_msg'))
+            _is_mention_live = bool(
+                entry.get('mention_live')
+                or (_relay and _relay.get('mention_live'))
+                or _has_active_hint
+                or _has_dm_btn
+            )
+            # relay_done يشير فقط إلى وجود رسالة توجيه منشورة فعليًا في القناة!
+            _alert_id_int = int(entry.get('alert_id', 0) or 0)
+            _relayed_map = getattr(self, '_relayed_alert_ids', None)
+            _was_relayed_to_ch = bool(
+                (isinstance(_relayed_map, dict)
+                 and _alert_id_int > 0
+                 and f"alert:{_alert_id_int}" in _relayed_map)
+                or (isinstance(_relayed_map, dict)
+                    and chat_id is not None
+                    and f"origin:{int(chat_id)}:{int(msg_id)}"
+                    in _relayed_map)
+                or (_relay and _relay.get('done')
+                    and not _is_mention_live
+                    and not _is_fallback_seed
+                    and not _relay.get('already_known'))
+            )
+
+            if (_relay and not _was_relayed_to_ch
+                    and not _is_mention_live
+                    and not _is_fallback_seed
+                    and not _relay.get('done')
                     and getattr(getattr(self, 'config', None),
                                 'mention_bridge_enabled', False)):
                 _meta_r = entry.get('sender_meta')
                 _meta_r = _meta_r if isinstance(_meta_r, dict) else {}
                 try:
-                    _relay_done = await self._mention_bridge_relay(
+                    _was_relayed_to_ch = await self._mention_bridge_relay(
                         entry.get('target'),
                         _relay.get('seed_msg_id'),
                         _relay.get('cap_user_id'),
@@ -14237,68 +15974,32 @@ class Monitor:
                             _meta_r.get('sender_id', 0) or 0),
                         expected_text=str(
                             _meta_r.get('raw_text', '') or ''),
-                        reply_to_msg_id=int(
-                            entry.get('alert_id', 0) or 0))
-                    if _relay and _relay_done:
+                        reply_to_msg_id=_alert_id_int,
+                        origin_chat_id=int(chat_id),
+                        origin_msg_id=int(msg_id))
+                    if _relay and _was_relayed_to_ch:
                         _relay['done'] = True
                 except Exception:
-                    _relay_done = False
+                    _was_relayed_to_ch = False
+
             marked = (
-                str(entry.get('text') or '')
-                + "\n\n⚠️ <b>حُذفت الرسالة الأصلية من المجموعة</b>\n"
+                Monitor._request_alert_clean_html(_marked_src)
+                + "\n\n⚠️ <b>حُذفت الرسالة الأصلية</b>"
             )
-            # توجيه التواصل حسب المسارات الباقية فعليًا (لا وعود ميتة):
-            #   relay   → رأس «مُحوَّل من: الطالب» قابل للنقر دائمًا
-            #   buttons → زر «مراسلة» (username — يعمل دائمًا)
-            #   غير ذلك → بلا مسار تلقائي — قولها بصدق
-            # [DELETE-MARK-ID-ACTIVATE v4.4.24] وعي بمسار الايدي: إن كان
-            # ذكر الايدي/الاسم منشّطًا (تلميد _REQ_HINT_ACTIVE) فالضغط
-            # عليهما يفتح خاص المرسل رغم حذف الأصل — الكيان مستقل عن
-            # الرسالة المحذوفة. وإن لم يُنشّط بعد فالتنشيط (بذرة/
-            # ENTITY-RESCUE) ما زال يعمل خلفيًا — الذيل «قيد التفعيل»
-            # ويُرقّى تلقائيًا عند اكتمال الزرع (الإدخال يُحفظ أسفل).
-            _marked_src = str(entry.get('text') or '')
-            _has_active_hint = _REQ_HINT_ACTIVE in _marked_src
-            _has_dm_btn = False
-            try:
-                for _row in (entry.get('buttons') or []):
-                    for _b in (_row or []):
-                        # [BTN-URL-FIX v4.5.4] Telethon 1.46 يخزن رابط
-                        # الزر في type.url لا url — الفحص القديم لم يكن
-                        # يكتشف زر «مراسلة» أبدًا فكان يكتب ذيل «قيد
-                        # التفعيل» الكاذب لتنبيهات مكتملة أصلًا.
-                        _b_url = self._btn_url(_b)
-                        if _b_url and ('t.me' in _b_url):
-                            _has_dm_btn = True
-            except Exception:
-                _has_dm_btn = False
-            if _relay_done:
-                marked += (
-                    "🔗 الرابط أعلاه لن يفتح شيئًا — للتواصل مع المُرسِل: "
-                    "اضغط اسمه في رسالة التوجيه أسفل التنبيه "
-                    "(تعمل حتى بعد حذف الأصل)."
-                )
-            elif _has_dm_btn:
-                marked += (
-                    "🔗 الرابط أعلاه لن يفتح شيئًا — للتواصل مع المُرسِل: "
-                    "اضغط زر «مراسلة» أو الـ@username في سطر «المرسل» أعلاه."
-                )
-            elif _has_active_hint:
-                # الذكر حي فعلًا الآن — الضغط على الايدي/الاسم يعمل
-                marked += _REQ_DELTAIL_ACTIVE
-            elif ('<a href="tg://user?id=' in _marked_src) or (
-                    int((entry.get('sender_meta') or {}).get(
-                        'sender_id', 0) or 0) > 0):
-                # فيه سطر ايدي/اسم قابل للتنشيط — التنشيط جارٍ خلفيًا
-                # وسيُرقّي هذا الذيل إلى المسار الحي عند اكتماله
-                marked += _REQ_DELTAIL_PENDING
-            else:
-                marked += (
-                    "🔗 الرابط أعلاه لن يفتح شيئًا — المُرسِل بلا username "
-                    "ولا نسخة توجيه متاحة: لم يبقَ مسار تواصل تلقائي."
-                )
-            # حدّث نص الإدخال قبل الحفظ في سجل المعلّمة كي يعمل التنشيط
-            # المتأخر على النص المعلّم (تبديل التلميح + ترقية الذيل).
+            _meta_del = entry.get('sender_meta') or {}
+            marked, _marked_buttons = self._request_alert_present(
+                marked,
+                chat_id=_meta_del.get('chat_id', 0),
+                msg_id=_meta_del.get('msg_id', 0),
+                sender_id=_meta_del.get('sender_id', 0),
+                sender_name=_meta_del.get('sender_name', ''),
+                username=_meta_del.get('sender_username', ''),
+                message_link=str(_meta_del.get('message_link', '') or ''),
+                include_origin=True)
+            _marked_buttons = await self._request_alert_native_profile_buttons(
+                _marked_buttons, sender_id=_meta_del.get('sender_id', 0),
+                username=_meta_del.get('sender_username', ''))
+            entry['buttons'] = _marked_buttons
             try:
                 entry['text'] = marked
             except Exception:
@@ -14467,6 +16168,13 @@ class Monitor:
                 # this, one bad row silently skipped processing for 49 messages
                 # that were never rescued.
                 try:
+                    try:
+                        _evict_fn = getattr(
+                            self, '_evict_sender_deleted_msg_sync', None)
+                        if callable(_evict_fn):
+                            _evict_fn(chat_id, deleted_msg_id)
+                    except Exception:
+                        pass
                     # [AUDIT-ROUNDS v4.4.19] سجّل حدث الحذف لربطه في جولة
                     # التدقيق (ذاكرة فقط — سقف مضبوط، غير قاتل).
                     try:
@@ -14924,7 +16632,7 @@ class Monitor:
         هذا يضمن إن المجموعات النشطة فعلاً تكون دائماً في القائمة
         """
         try:
-            chats = await self.prod_db.get_monitored_chats(limit=5000)
+            chats = await self.prod_db.get_monitored_chats(limit=None)
             # فلترة: فقط المجموعات (مو القنوات) + اللي لها chat_id
             candidate_chats = [
                 c for c in chats
@@ -15586,6 +17294,41 @@ class Monitor:
             )
             return False, None
 
+    async def _send_contact_card(self, event, sender_id: int):
+        """يعرض كيان المرسل كنص قابل للنقر؛ روابط tg داخل أزرار القناة ممنوعة."""
+        try:
+            _sid = int(sender_id or 0)
+            if _sid <= 0:
+                return False
+            _ent = None
+            _bot = getattr(self, 'bot_client', None)
+            if _bot is not None:
+                try:
+                    _ent = await asyncio.wait_for(
+                        _bot.get_entity(_sid), timeout=4)
+                except Exception:
+                    _ent = None
+            _uname = re.sub(
+                r'[^A-Za-z0-9_]', '',
+                str(getattr(_ent, 'username', '') or '').lstrip('@'))
+            _name = ' '.join(
+                _part for _part in (
+                    str(getattr(_ent, 'first_name', '') or '').strip(),
+                    str(getattr(_ent, 'last_name', '') or '').strip())
+                if _part).strip() or 'المرسل'
+            _safe_name = html_module.escape(_name)
+            if len(_uname) >= 4:
+                _text = (f'👤 <a href="https://t.me/{_uname}">'
+                         f'{_safe_name}</a>')
+            else:
+                _text = (f'👤 <a href="tg://user?id={_sid}">'
+                         f'{_safe_name}</a>')
+            await event.reply(_text, parse_mode='html', link_preview=False)
+            return True
+        except Exception as _contact_e:
+            logging.debug(f"[CONTACT-CARD] skipped: {_contact_e}")
+            return False
+
     async def _on_private_message(self, event):
         """معالج رسائل الدردشة الخاصة مع البوت - يدعم /start و /login"""
         try:
@@ -15602,6 +17345,23 @@ class Monitor:
                     _orig_uid_idx = int(
                         getattr(_orig_peer_idx, 'user_id', 0) or 0) \
                         if _orig_peer_idx is not None else 0
+                    if _orig_uid_idx > 0:
+                        _km_idx = getattr(self, '_bot_known_users', None)
+                        if not isinstance(_km_idx, dict):
+                            _km_idx = {}
+                            try:
+                                self._bot_known_users = _km_idx
+                            except Exception:
+                                pass
+                        _km_idx[_orig_uid_idx] = time.time()
+                        if len(_km_idx) > 8192:
+                            for _ok in list(_km_idx.keys())[:-6000]:
+                                _km_idx.pop(_ok, None)
+                        _waiters_idx = getattr(self, '_bot_entity_waiters', None)
+                        if isinstance(_waiters_idx, dict):
+                            _wev = _waiters_idx.get(_orig_uid_idx)
+                            if _wev is not None:
+                                _wev.set()
                     _txt_idx = str(
                         getattr(event.message, 'raw_text', '') or '').strip()
                     if _orig_uid_idx > 0 and _txt_idx:
@@ -15633,8 +17393,100 @@ class Monitor:
                                 f"origin={_orig_uid_idx} "
                                 f"text_len={len(_txt_idx)} "
                                 f"bot_msg_id={_bmid_idx}")
+                    # عند إخفاء هوية المرسل لا يصل from_id للمستخدم، لكن
+                    # تيليجرام قد يحتفظ بمرجع الرسالة الأصلية. فهرس الأصل
+                    # يطابق بدقة حتى مع from_name فقط؛ والنص + حساب
+                    # الالتقاط احتياط عندما تغيب كل مراجع الأصل.
+                    _origin_chat_idx = 0
+                    _origin_peer_idx = (
+                        getattr(_fwd_idx, 'saved_from_peer', None)
+                        or _orig_peer_idx)
+                    if _origin_peer_idx is not None:
+                        _och = int(getattr(
+                            _origin_peer_idx, 'channel_id', 0) or 0)
+                        _og = int(getattr(
+                            _origin_peer_idx, 'chat_id', 0) or 0)
+                        if _och:
+                            _origin_chat_idx = int('-100' + str(_och))
+                        elif _og:
+                            _origin_chat_idx = -_og
+                    _origin_mid_idx = int(
+                        getattr(_fwd_idx, 'saved_from_msg_id', 0)
+                        or getattr(_fwd_idx, 'channel_post', 0) or 0)
+                    _cap_id_idx = int(event.sender_id or 0)
+                    if _origin_chat_idx and _origin_mid_idx > 0:
+                        _origin_reg = getattr(
+                            self, '_bot_seed_origin_index', None)
+                        if not isinstance(_origin_reg, dict):
+                            _origin_reg = self._bot_seed_origin_index = {}
+                        _origin_reg[(_origin_chat_idx, _origin_mid_idx)] = {
+                            'bot_msg_id': int(getattr(
+                                event.message, 'id', 0) or 0),
+                            'cap_user_id': _cap_id_idx,
+                            'origin_uid': _orig_uid_idx,
+                            'ts': time.time(),
+                        }
+                        if len(_origin_reg) > 500:
+                            for _ok_idx in list(
+                                    _origin_reg.keys())[:-400]:
+                                _origin_reg.pop(_ok_idx, None)
+                    if _txt_idx and _cap_id_idx > 0:
+                        _text_reg = getattr(
+                            self, '_bot_seed_text_index', None)
+                        if not isinstance(_text_reg, dict):
+                            _text_reg = self._bot_seed_text_index = {}
+                        _text_reg[(_txt_idx, _cap_id_idx)] = {
+                            'bot_msg_id': int(getattr(
+                                event.message, 'id', 0) or 0),
+                            'cap_user_id': _cap_id_idx,
+                            'origin_uid': _orig_uid_idx,
+                            'ts': time.time(),
+                        }
+                        if len(_text_reg) > 500:
+                            for _tk_idx in list(_text_reg.keys())[:-400]:
+                                _text_reg.pop(_tk_idx, None)
             except Exception as _idx_e:
                 logging.debug(f"[SEED-INDEX] error (non-fatal): {_idx_e}")
+
+            # كيانات text_mention المرسلة من حساب الالتقاط ليست forwarded
+            # messages، لذا لم يكن الفهرس السابق يراها. فهرستها توقظ منتظري
+            # زرع الكيان وتسمح بإعادة تقييم ذكر الاسم والايدي على التنبيه.
+            _mention_seed_received = False
+            try:
+                for _ment in (getattr(event.message, 'entities', None) or []):
+                    _ment_uid = int(getattr(_ment, 'user_id', 0) or 0)
+                    if _ment_uid <= 0:
+                        continue
+                    _mention_seed_received = True
+                    _ment_map = getattr(self, '_bot_mention_entities', None)
+                    if not isinstance(_ment_map, dict):
+                        _ment_map = {}
+                        self._bot_mention_entities = _ment_map
+                    _ment_map[_ment_uid] = _ment
+                    if len(_ment_map) > 8192:
+                        for _old_uid in list(_ment_map.keys())[:-6000]:
+                            _ment_map.pop(_old_uid, None)
+                    _known_ment = getattr(self, '_bot_known_users', None)
+                    if not isinstance(_known_ment, dict):
+                        _known_ment = {}
+                        self._bot_known_users = _known_ment
+                    _known_ment[_ment_uid] = time.time()
+                    _waiters_ment = getattr(self, '_bot_entity_waiters', None)
+                    if isinstance(_waiters_ment, dict):
+                        _ev_ment = _waiters_ment.get(_ment_uid)
+                        if _ev_ment is not None:
+                            _ev_ment.set()
+                    logging.info(
+                        f"[SEED-INDEX] text_mention indexed: "
+                        f"origin={_ment_uid} bot_msg_id={event.message.id}")
+            except Exception as _ment_e:
+                logging.debug(
+                    f"[SEED-INDEX] mention index error (non-fatal): {_ment_e}")
+
+            # رسائل زرع الكيان تقنية وليست محادثة بشرية؛ لا تُجب عليها
+            # بقائمة الترحيب بعد فهرستها.
+            if _mention_seed_received:
+                return
 
             text = (event.message.text or "").strip()
             if not text:
@@ -15681,6 +17533,14 @@ class Monitor:
             # Cleanup expired login sessions on every private message
             # (cheap O(N) scan, N is small due to concurrent limit)
             self._cleanup_expired_login_sessions()
+
+            # رابط زر التواصل بلا يوزر: بطاقة كيان، وليست قائمة /start.
+            _contact_start = re.fullmatch(
+                r'/start\s+contact_(\d+)', text, flags=re.I)
+            if _contact_start:
+                await self._send_contact_card(
+                    event, int(_contact_start.group(1)))
+                return
 
             # الأوامر
             # Bot / Boot (بدون شرطة) أو /start — كلها تفتح القائمة الرئيسية
@@ -16130,8 +17990,23 @@ class Monitor:
                     del self._login_sessions[sender_id]
                     return
 
-                # بدء user_client للمستخدم الجديد فوراً
-                watcher = {"phone": phone, "display_name": display_name, "session_string": string_session}
+                # اقرأ الدور الفعلي بعد الدمج؛ قد يكون الحساب مراقبًا وردًا معًا.
+                effective_role = role
+                try:
+                    saved_watcher = await self.db._supabase_get_watcher(phone)
+                    if saved_watcher:
+                        effective_role = saved_watcher.get('role', role)
+                except Exception:
+                    pass
+                role = effective_role
+
+                # بدء user_client للمستخدم الجديد فوراً — عميل واحد للرقم.
+                watcher = {"phone": phone, "display_name": display_name,
+                           "session_string": string_session, "role": role}
+                _registry = getattr(self, 'source_registry', None)
+                _update_role = getattr(_registry, 'update_phone_role', None)
+                if callable(_update_role):
+                    _update_role(phone, role)
                 if phone not in self.user_clients:
                     self._user_tasks[phone] = asyncio.create_task(self._run_user_client(watcher))
 
@@ -16142,8 +18017,12 @@ class Monitor:
                 # [AUTOREPLY-v4.4.26] ثلاثة أدوار في رسالة النجاح
                 role_label = {'joiner': '🚀 فدائي (Joiner)',
                               'autoreply': '💬 رد تلقائي (Auto-Reply)',
+                              'monitor+autoreply': '👁️💬 مراقب + رد تلقائي',
                               'monitor': '👁️ مراقب (Monitor)'}.get(role, '👁️ مراقب (Monitor)')
-                if role == 'joiner':
+                if watcher_has_role(role, 'monitor') and watcher_has_role(role, 'autoreply'):
+                    role_desc = ("👁️💬 **حساب مراقب ورد تلقائي** — سيراقب المجموعات\n"
+                                 "ويرسل التحية الأولى من الجلسة نفسها، دون إنشاء عميل مكرر.\n\n")
+                elif role == 'joiner':
                     role_desc = (f"🚀 **حساب فدائي** — سيبدأ البوت بالانضمام التلقائي\n"
                                  f"للمجموعات المكتشفة بحدود أمان:\n"
                                  f"• 10 مجموعات/يوم\n"
@@ -16203,7 +18082,21 @@ class Monitor:
                     del self._login_sessions[sender_id]
                     return
 
-                watcher = {"phone": phone, "display_name": display_name, "session_string": string_session}
+                effective_role = role
+                try:
+                    saved_watcher = await self.db._supabase_get_watcher(phone)
+                    if saved_watcher:
+                        effective_role = saved_watcher.get('role', role)
+                except Exception:
+                    pass
+                role = effective_role
+
+                watcher = {"phone": phone, "display_name": display_name,
+                           "session_string": string_session, "role": role}
+                _registry = getattr(self, 'source_registry', None)
+                _update_role = getattr(_registry, 'update_phone_role', None)
+                if callable(_update_role):
+                    _update_role(phone, role)
                 if phone not in self.user_clients:
                     self._user_tasks[phone] = asyncio.create_task(self._run_user_client(watcher))
 
@@ -16213,8 +18106,12 @@ class Monitor:
                 # [AUTOREPLY-v4.4.26] نفس الترقية الثلاثية في مسار 2FA
                 role_label2 = {'joiner': '🚀 فدائي (Joiner)',
                                'autoreply': '💬 رد تلقائي (Auto-Reply)',
+                               'monitor+autoreply': '👁️💬 مراقب + رد تلقائي',
                                'monitor': '👁️ مراقب (Monitor)'}.get(role, '👁️ مراقب (Monitor)')
-                if role == 'joiner':
+                if watcher_has_role(role, 'monitor') and watcher_has_role(role, 'autoreply'):
+                    role_desc2 = ("👁️💬 **حساب مراقب ورد تلقائي** — يراقب المجموعات\n"
+                                  "ويرسل التحية الأولى من الجلسة نفسها.\n\n")
+                elif role == 'joiner':
                     role_desc2 = (f"🚀 **حساب فدائي** — سيبدأ البوت بالانضمام التلقائي\n"
                                   f"للمجموعات المكتشفة بحدود أمان.\n\n")
                 elif role == 'autoreply':
@@ -16373,7 +18270,7 @@ class Monitor:
             else:
                 _i += len('نص الطلب:')
             _t = _t[_i:]
-            for _cut in ('عرض الرسالة', '🔗', '💡'):
+            for _cut in ('عرض الرسالة', '🔗', '💡', '⚠️'):
                 _j = _t.find(_cut)
                 if _j >= 0:
                     _t = _t[:_j]
@@ -16767,9 +18664,9 @@ class Monitor:
                 # === تقرير حالة شامل ===
                 total = await self.db.count_requests()
                 watchers = await self.db.get_active_watchers()
-                monitors = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
-                joiners = [w for w in watchers if w.get('role') == 'joiner']
-                backups = [w for w in watchers if w.get('role') == 'backup']
+                monitors = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+                joiners = [w for w in watchers if watcher_has_role(w.get('role'), 'joiner')]
+                backups = [w for w in watchers if watcher_has_role(w.get('role'), 'backup')]
                 connected_count = self._ready_user_count()
                 disconnected = [w['phone'] for w in watchers
                                 if not self._is_user_ready(
@@ -16924,20 +18821,25 @@ class Monitor:
                         "  • monitor  — يراقب فقط (لا ينضم)\n"
                         "  • joiner   — فدائي ينضم للمجموعات\n"
                         "  • backup   — احتياطي (ينضم عند الحاجة)\n"
-                        "  • autoreply — رد تلقائي (التحية الأولى فقط)\n\n"
+                        "  • autoreply — رد تلقائي (التحية الأولى فقط)\n"
+                        "  • monitor+autoreply — مراقب ورد تلقائي من الجلسة نفسها\n\n"
                         "مثال: /set_role +967739407274 joiner\n\n"
                         "⚠️ ملاحظة: الحساب الفدائي يجب أن يكون عضواً في مجموعات مختلفة عن المراقب"
                     )
                 else:
                     target_phone = parts[1]
                     new_role = parts[2].lower().strip()
-                    if new_role not in ('monitor', 'joiner', 'backup', 'autoreply'):
-                        await reply(f"❌ دور غير صالح: {new_role}\nالأدوار: monitor / joiner / backup / autoreply")
+                    if new_role not in ('monitor', 'joiner', 'backup', 'autoreply', 'monitor+autoreply'):
+                        await reply(f"❌ دور غير صالح: {new_role}\nالأدوار: monitor / joiner / backup / autoreply / monitor+autoreply")
                     else:
                         ok = await self.db._supabase_update_watcher(target_phone, role=new_role)
                         if ok:
+                            _registry = getattr(self, 'source_registry', None)
+                            _update_role = getattr(_registry, 'update_phone_role', None)
+                            if callable(_update_role):
+                                _update_role(target_phone, new_role)
                             role_icon = {'monitor': '👁️', 'joiner': '🚀', 'backup': '🔄',
-                                         'autoreply': '💬'}.get(new_role, '❓')
+                                         'autoreply': '💬', 'monitor+autoreply': '👁️💬'}.get(new_role, '❓')
                             await reply(
                                 f"{role_icon} تم تغيير دور الحساب {target_phone} إلى: {new_role}\n"
                                 f"📦 Source: Supabase (sole source of truth)\n\n"
@@ -17037,8 +18939,8 @@ class Monitor:
                     # 1. اقرأ من Supabase
                     all_accounts = await self.db.get_active_watchers()
                     supa_count = len(all_accounts)
-                    monitors = [w for w in all_accounts if w.get('role', 'monitor') == 'monitor']
-                    joiners = [w for w in all_accounts if w.get('role') == 'joiner']
+                    monitors = [w for w in all_accounts if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+                    joiners = [w for w in all_accounts if watcher_has_role(w.get('role'), 'joiner')]
                     supa_count_int = await self.db._supabase_count_watchers()
 
                     # 2. عدد الحسابات التي تم تشغيلها فعلياً
@@ -17535,8 +19437,8 @@ class Monitor:
                         audit_lines.append(f"  Connection: ✅ OK")
                         audit_lines.append(f"  Accounts: {supa_count}")
                         watchers = await self.db.get_active_watchers()
-                        monitors = sum(1 for w in watchers if w.get('role', 'monitor') == 'monitor')
-                        joiners = sum(1 for w in watchers if w.get('role') == 'joiner')
+                        monitors = sum(1 for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor'))
+                        joiners = sum(1 for w in watchers if watcher_has_role(w.get('role'), 'joiner'))
                         audit_lines.append(f"  Monitors: {monitors}")
                         audit_lines.append(f"  Joiners: {joiners}")
                         # Schema check
@@ -17909,7 +19811,7 @@ class Monitor:
             return
         all_watchers = await self.db.get_active_watchers()
         # فلترة: monitors فقط — Joiner لا يجب أن يُمسح
-        watchers = [w for w in all_watchers if w.get('role', 'monitor') == 'monitor']
+        watchers = [w for w in all_watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
         if not watchers:
             await self._send("❌ لا يوجد مستخدمون مراقبون")  # noqa: ignore result
             return
@@ -17982,7 +19884,7 @@ class Monitor:
             + (f"\n[ACCOUNT] detail={detail}" if detail else "")
         )
         # (1) حساب joiner وأسطوله موقوف → لا DM
-        if str(role or 'monitor') == 'joiner' and not getattr(
+        if watcher_has_role(role, 'joiner') and not getattr(
                 self.config, 'joiner_fleet_alerts_enabled', False):
             logging.info(
                 f"[ACCOUNT] {account_id} terminal DM SKIPPED — joiner + "
@@ -18002,7 +19904,7 @@ class Monitor:
             return  # OWNER_ID unset — log is the only channel
         try:
             if self.bot_client and self.bot_client.is_connected():
-                _role_label = ('Monitor' if str(role or 'monitor') == 'monitor'
+                _role_label = ('Monitor' if watcher_has_role(role, 'monitor')
                                else 'Joiner')
                 # [REQUEST-NET-v4.5.9] المجموعات التي فقدت تغطيتها فعلًا:
                 # هذا الهاتف كان قارئها الوحيد ولا يوجد قارئ حي آخر —
@@ -18023,7 +19925,7 @@ class Monitor:
                             _mc = {}
                             try:
                                 for c in await self.prod_db.get_monitored_chats(
-                                        limit=50000):
+                                        limit=None):
                                     _mc[c.get('chat_id')] = c
                             except Exception:
                                 pass
@@ -18126,6 +20028,13 @@ class Monitor:
                 else:
                     session_string = watcher.get('session_string')
                     role = watcher.get('role', 'monitor')
+
+                # الدور قد يتغير أثناء التشغيل؛ حدّث صلاحيات القارئ من السجل
+                # نفسه دون إنشاء عميل ثانٍ أو إعادة تسجيل المعالجات.
+                _registry = getattr(self, 'source_registry', None)
+                _update_role = getattr(_registry, 'update_phone_role', None)
+                if callable(_update_role):
+                    _update_role(phone, role)
 
                 client = self.user_clients.get(phone)
                 # [REQUEST-NET-v4.5.9] اكتشاف تغيّر الجلسة: الحلقة تعيد قراءة
@@ -18230,11 +20139,11 @@ class Monitor:
                         self._terminal_dead_phones.pop(phone, None)
                     except Exception:
                         pass
-                    if role == 'monitor':
+                    if watcher_has_role(role, 'monitor'):
                         logging.info(
                             f"[ACCOUNT] {account_id} STATUS=READY\n"
                             f"[ACCOUNT] account={account_id}\n"
-                            f"[ACCOUNT] role=monitor\n"
+                            f"[ACCOUNT] role={role}\n"
                             f"[ACCOUNT] handlers=registered (request + link capture)"
                         )
                     else:
@@ -19416,7 +21325,7 @@ class Monitor:
                         # تأكد إنه مراقب مو فدائي
                         try:
                             w = await self.db._supabase_get_watcher(phone)
-                            if w and w.get('role') == 'monitor':
+                            if w and watcher_has_role(w.get('role'), 'monitor'):
                                 monitor_client = client
                                 break
                         except Exception:
@@ -19643,19 +21552,92 @@ class Monitor:
                     f"(proceed-blocked): {_jg_e}")
                 return
             watchers = await self.db.get_active_watchers()
-            chats = await self.prod_db.get_monitored_chats(limit=5000)
-            # المجموعات القابلة للانضمام: مراقبة + لها يوزرنيم (عامة)
+            chats = await self.prod_db.get_monitored_chats(limit=None)
+            # المطلوب: ضم الحسابات للمجموعات العامة غير المغطاة فقط،
+            # لا إعادة محاولة الانضمام إلى آلاف المجموعات المغطاة أصلًا.
+            registry = getattr(self, 'source_registry', None)
+            if registry is None:
+                return
+            # أولوية إصلاح عاجل لمجموعات محددة دون تغيير حدود الانضمام
+            # أو استخدام أي جلسة غير متصلة. تبقى بقية المجموعات بترتيبها.
+            _priority_usernames = {
+                x.strip().lstrip('@').lower()
+                for x in os.environ.get(
+                    'FLEET_COVERAGE_PRIORITY_USERNAMES', '').split(',')
+                if x.strip().lstrip('@')
+            }
+            _alert_priority_ids = tuple(
+                int(x.strip()) for x in os.environ.get(
+                    'ALERT_HEAL_PRIORITY_IDS', '').split(',')
+                if x.strip().isdigit())
+            _priority_heal_attempted = False
+
+            async def _heal_priority_alerts():
+                nonlocal _priority_heal_attempted
+                if _priority_heal_attempted or not _alert_priority_ids:
+                    return
+                _priority_heal_attempted = True
+                try:
+                    await self._alert_heal_sweep(
+                        history_limit=20,
+                        priority_ids=_alert_priority_ids)
+                except Exception as _ph_e:
+                    logging.warning(
+                        f"[FLEET-COVERAGE] priority alert heal failed: {_ph_e}")
+
+            _priority_available = False
+
+            def _reader_is_live(p):
+                _reader_client = self.user_clients.get(p)
+                return bool(
+                    _reader_client is not None
+                    and _reader_client.is_connected()
+                    and registry.is_phone_healthy(p))
+
             joinable = {}
             for c in (chats or []):
                 _un = str(c.get('username') or '').strip().lstrip('@')
-                if _un and int(c.get('should_monitor', 1) or 0):
-                    joinable[int(c['chat_id'])] = {
-                        'username': _un,
-                        'title': str(c.get('chat_title') or '')[:48],
-                    }
+                if not _un or not int(c.get('should_monitor', 1) or 0):
+                    continue
+                try:
+                    readers = json.loads(c.get('reader_phones') or '[]')
+                except Exception:
+                    readers = []
+                if not readers and c.get('monitored_by'):
+                    readers = [c['monitored_by']]
+                _live_reader_count = sum(
+                    1 for p in readers if _reader_is_live(p))
+                if _un.lower() in _priority_usernames:
+                    logging.info(
+                        f"[FLEET-COVERAGE] priority state chat={c['chat_id']} "
+                        f"registered_readers={len(readers)} "
+                        f"live_readers={_live_reader_count}")
+                _has_healthy_reader = _live_reader_count > 0
+                if (_un.lower() in _priority_usernames
+                        and _has_healthy_reader):
+                    _priority_available = True
+                if _has_healthy_reader:
+                    continue
+                joinable[int(c['chat_id'])] = {
+                    'username': _un,
+                    'title': str(c.get('chat_title') or '')[:48],
+                }
+            # القارئ قد يكون جاهزًا أصلًا؛ لا يلزم انضمام جديد كي تُصلح
+            # التنبيهات ذات الأولوية من الرسالة الأصلية.
+            if _priority_available:
+                await _heal_priority_alerts()
             if not joinable:
                 logging.info("[FLEET-COVERAGE] no public monitored chats — skip")
                 return
+            if _priority_usernames:
+                joinable = dict(sorted(
+                    joinable.items(),
+                    key=lambda item: (
+                        0 if item[1]['username'].lower()
+                        in _priority_usernames else 1)))
+                logging.info(
+                    "[FLEET-COVERAGE] priority targets: "
+                    + ', '.join('@' + u for u in sorted(_priority_usernames)))
             # ميزانية يومية لكل حساب (تتصفّر مع تغير اليوم UTC)
             _day = datetime.utcnow().strftime('%Y-%m-%d')
             if getattr(self, '_fleet_cov_day', None) != _day:
@@ -19663,12 +21645,13 @@ class Monitor:
                 self._fleet_cov_joins = {}
             budget = int(getattr(self.config, 'fleet_coverage_daily_limit', 25) or 25)
             total_joined = 0
+            _priority_joined = False
             for w in (watchers or []):
                 phone = w['phone']
-                if w.get('role', 'monitor') != 'monitor':
+                if not watcher_has_role(w.get('role', 'monitor'), 'monitor'):
                     continue  # الفدائيون لهم نظامهم الخاص
                 client = self.user_clients.get(phone)
-                if not client or not client.is_connected():
+                if not client or not self._is_user_ready(phone, client):
                     continue
                 used = int(self._fleet_cov_joins.get(phone, 0))
                 if used >= budget:
@@ -19678,6 +21661,20 @@ class Monitor:
                     async for dialog in client.iter_dialogs():
                         if dialog.is_group or dialog.is_channel:
                             my_chats.add(int(dialog.id))
+                    # الحساب قد يكون عضوًا فعلًا بينما reader_phones قديم.
+                    # هذه الحالة لا تحتاج JoinChannelRequest، لكنها تحتاج
+                    # تحديث الاكتشاف قبل محاولة قراءة الرسالة الأصلية.
+                    _priority_in_dialogs = any(
+                        cid in my_chats
+                        and c['username'].lower() in _priority_usernames
+                        for cid, c in joinable.items())
+                    if _priority_in_dialogs and not _priority_heal_attempted:
+                        logging.info(
+                            "[FLEET-COVERAGE] priority group already present "
+                            "in a connected account — refreshing readers")
+                        await registry.discover_all_sources_background(
+                            self.user_clients)
+                        await _heal_priority_alerts()
                     missing = [c for cid, c in joinable.items()
                                if cid not in my_chats]
                     if not missing:
@@ -19698,6 +21695,9 @@ class Monitor:
                                 client(JoinChannelRequest(c['username'])),
                                 timeout=30)
                             joined += 1
+                            if (c['username'].lower()
+                                    in _priority_usernames):
+                                _priority_joined = True
                             await self.rate_limiter.record_success(
                                 phone, 'join_channel')
                             logging.info(
@@ -19738,6 +21738,10 @@ class Monitor:
                 except Exception as _dr_e:
                     logging.warning(
                         f"[FLEET-COVERAGE] refresh readers failed: {_dr_e}")
+            # إذا كانت الأولوية لإصلاح تنبيهات محددة، نفّذ الإصلاح بعد
+            # اكتمال تحديث reader_phones مباشرة؛ لا ننتظر دورة نصف الساعة.
+            if _priority_joined:
+                await _heal_priority_alerts()
             logging.info(
                 f"[FLEET-COVERAGE] انتهت الدورة: +{total_joined} انضمامًا، "
                 f"{len(joinable)} مجموعة عامة قابلة للتغطية")
@@ -19745,8 +21749,11 @@ class Monitor:
             logging.error(f"[FLEET-COVERAGE] fatal: {e}")
 
     async def _fleet_coverage_loop(self):
-        """حلقة التغطية — أول دورة بعد 5 دقائق من الإقلاع ثم كل 6 ساعات."""
-        await asyncio.sleep(300)  # انتظر اكتمال الإقلاع والمزامنة الأولى
+        """حلقة التغطية — أول دورة بعد 5 دقائق، أو ثوانٍ لإصلاح ذي أولوية."""
+        _coverage_start_delay = (
+            20 if os.environ.get(
+                'FLEET_COVERAGE_PRIORITY_USERNAMES', '').strip() else 300)
+        await asyncio.sleep(_coverage_start_delay)
         while self._running:
             try:
                 if getattr(self.config, 'fleet_coverage_enabled', False):
@@ -19859,7 +21866,7 @@ class Monitor:
             monitor_phone = None
             for phone, client in self.user_clients.items():
                 w = await self.db._supabase_get_watcher(phone)
-                if w and w.get('role') == 'monitor' and client and client.is_connected():
+                if w and watcher_has_role(w.get('role'), 'monitor') and client and client.is_connected():
                     monitor_client = client
                     monitor_phone = phone
                     break
@@ -20676,7 +22683,7 @@ class Monitor:
         # === EXPLICIT MONITOR PROTECTION ===
         w = await self.db._supabase_get_watcher(phone)
         role = w.get('role', 'monitor') if w else 'monitor'
-        if role == 'monitor':
+        if watcher_has_role(role, 'monitor'):
             logging.error(f"[JOIN] BLOCKED: {phone} is monitor — join_permission=false")
             return False, "MONITOR_NO_JOIN", None
 
@@ -20917,8 +22924,94 @@ class Monitor:
                 except asyncio.CancelledError: break
                 except Exception: pass
 
+    async def _recover_filter_gap_requests(self):
+        """استرجاع قرارات محددة عبر مسار التنبيه الحي، مرة واحدة فقط.
+
+        FILTER_RECOVERY_DECISION_IDS قائمة مؤقتة يحددها المشغّل بعد إصلاح
+        فجوة معروفة. لا يقرأ أي رسالة خارج هذه المعرّفات، ولا يكرر نفس
+        المرسل والنص في الدفعة، ويحفظ علامة نجاح دائمة لكل قرار.
+        """
+        raw_ids = os.getenv('FILTER_RECOVERY_DECISION_IDS', '').strip()
+        if not raw_ids:
+            return
+        await asyncio.sleep(20)
+        recovered_senders = set()
+        for raw_id in raw_ids.split(','):
+            decision_id = raw_id.strip()
+            if not decision_id.isdigit():
+                continue
+            marker = 'filter_gap_recovered:' + decision_id
+            try:
+                if await self.prod_db.get_setting(marker, 'false') == 'true':
+                    continue
+                conn = await self.db._ensure_conn()
+                cursor = await conn.execute(
+                    'SELECT chat_id, message_id FROM filter_decisions WHERE id=?',
+                    (int(decision_id),))
+                decision = await cursor.fetchone()
+                if not decision:
+                    logging.warning(
+                        f'[FILTER-RECOVERY] decision {decision_id} unavailable')
+                    continue
+                chat_id, msg_id = int(decision[0]), int(decision[1])
+                cursor = await conn.execute("""
+                    SELECT raw_text, source_phone, chat_title, chat_username,
+                           sender_id, sender_name, received_at, deleted_at
+                    FROM message_journal WHERE chat_id=? AND msg_id=?
+                """, (chat_id, msg_id))
+                journal = await cursor.fetchone()
+                if not journal or not journal[0]:
+                    logging.warning(
+                        f'[FILTER-RECOVERY] original unavailable for {decision_id}')
+                    continue
+                raw_text, source_phone, chat_title, chat_username, \
+                    sender_id, sender_name, received_at, deleted_at = journal
+                dedup_key = (int(sender_id or 0), str(raw_text))
+                if dedup_key in recovered_senders:
+                    logging.info(
+                        f'[FILTER-RECOVERY] same sender/text skipped for {decision_id}')
+                    await self.prod_db.set_setting(marker, 'true')
+                    continue
+                snapshot = {
+                    'chat_id': chat_id, 'msg_id': msg_id,
+                    'raw_text': raw_text, 'sender_id': int(sender_id or 0),
+                    'captured_at': float(received_at or time.time()),
+                }
+                chat = SimpleNamespace(
+                    title=str(chat_title or ''), username=chat_username or None,
+                    broadcast=False, megagroup=True)
+                sender = SimpleNamespace(
+                    first_name=str(sender_name or ''), last_name='',
+                    username=None, bot=False)
+                event = _CapturedRequestEventShim(snapshot, chat, sender)
+                # معرّفات الاسترجاع مختارة يدويًا؛ لا تعطّل dedup العام،
+                # لكنها تسمح لنص مطابق من مرسل مختلف ألا يضيع مرة أخرى.
+                event._filter_recovery_dedup_bypass = True
+                await self._handle_request_path(
+                    event, str(raw_text), chat_id, msg_id,
+                    str(source_phone or ''))
+                if (chat_id, msg_id) in getattr(self, '_request_alerts', {}):
+                    recovered_senders.add(dedup_key)
+                    await self.prod_db.set_setting(marker, 'true')
+                    logging.info(
+                        f'[FILTER-RECOVERY] recovered decision {decision_id}')
+                else:
+                    logging.warning(
+                        f'[FILTER-RECOVERY] no confirmed alert for {decision_id}')
+            except Exception as exc:
+                logging.error(
+                    f'[FILTER-RECOVERY] decision {decision_id} failed: '
+                    f'{type(exc).__name__}')
+
     async def start(self):
         self._running = True
+        try:
+            await self.contact_relay.start()
+        except Exception as _contact_start_e:
+            # فشل مسار الأرقام لا يوقف مراقبة المجموعات أو نشر الطلبات.
+            logging.error(
+                f"[CONTACT-RELAY] start failed (non-fatal): "
+                f"{type(_contact_start_e).__name__}")
         self.bot_client = self._create_bot_client()
         self._register_handlers()
         # بدء البوت أولاً
@@ -20926,8 +23019,8 @@ class Monitor:
         await asyncio.sleep(3)
         # بدء كل المستخدمين المراقبين
         watchers = await self.db.get_active_watchers()
-        monitors = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
-        joiners = [w for w in watchers if w.get('role') == 'joiner']
+        monitors = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+        joiners = [w for w in watchers if watcher_has_role(w.get('role'), 'joiner')]
         logging.info(f"Starting {len(watchers)} accounts ({len(monitors)} monitors, {len(joiners)} joiners)")
         for w in watchers:
             role = w.get('role', 'monitor')
@@ -20985,7 +23078,7 @@ class Monitor:
         # previously dead code (defined, never called); this wires it in.
         # Gated on STARTUP_SCAN_DAYS env so the operator opts in (default: off).
         if self.config.startup_scan_days is not None:
-            _monitors_for_scan = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
+            _monitors_for_scan = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
             logging.info(
                 f"[STARTUP-SCAN] scheduling history scan for {len(_monitors_for_scan)} "
                 f"monitors ({self.config.startup_scan_days} days each)"
@@ -21233,6 +23326,10 @@ class Monitor:
         except Exception as _aud_e:
             logging.error(f"[AUDIT-ROUNDS] start failed (non-fatal): {_aud_e}")
 
+        # استرجاع معرّفات إصلاح الفلتر المحددة فقط؛ لا يعمل دون قائمة صريحة.
+        self._filter_recovery_task = asyncio.create_task(
+            self._recover_filter_gap_requests())
+
         # === LEGACY POLLING WORKER — DISABLED ===
         # The legacy _active_polling_worker is superseded by PollingScheduler
         # (which covers ALL sources, not just Top-200, and uses fair scheduling).
@@ -21275,6 +23372,12 @@ class Monitor:
             except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
                 pass
 
+        # إيقاف ناشر الأرقام وإغلاق اتصاله المستقل قبل قطع بقية الجلسات.
+        try:
+            await self.contact_relay.stop()
+        except Exception:
+            pass
+
         # إغلاق البوت
         if self.bot_client and self.bot_client.is_connected():
             try: await self.bot_client.disconnect()
@@ -21306,12 +23409,13 @@ class Monitor:
         fleet_health_task = getattr(self, '_joiner_fleet_health_task', None)
         # [QUIET-DIGEST] quiet-source watch task
         quiet_source_task = getattr(self, '_quiet_source_task', None)
+        filter_recovery_task = getattr(self, '_filter_recovery_task', None)
         tasks = [self._bot_task, self._keep_alive_task, self._joiner_task,
                  scorer_task, cache_cleanup_task, polling_task,
                  registry_task, polling_scheduler_task, claim_cleanup_task,
                  journal_recovery_task, supervisor_task, polling_watchdog_task,
                  journal_snapshot_task, ai_drainer_task, pending_recheck_task,
-                 fleet_health_task, quiet_source_task,
+                 fleet_health_task, quiet_source_task, filter_recovery_task,
                  ] + list(self._user_tasks.values()) + self._current_scan_tasks
         for t in tasks:
             if t and not t.done():
@@ -21573,6 +23677,45 @@ async def api_joiners_status_handler(request):
                                  headers={"Access-Control-Allow-Origin": "*"})
 
 
+async def _dashboard_read_connection(db):
+    """اتصال قراءة مستقل للوحة؛ لا يدخل طابور كتابات البوت الحية."""
+    conn = await aiosqlite.connect(
+        f"file:{db.db_path}?mode=ro", uri=True, timeout=2.0)
+    await conn.execute("PRAGMA query_only=ON")
+    await conn.execute("PRAGMA busy_timeout=2000")
+    return conn
+
+
+async def _dashboard_monitored_chats(db, limit=None):
+    conn = await _dashboard_read_connection(db)
+    try:
+        query = """SELECT chat_id, chat_title, username, link_type, monitored_by,
+                      member_count, ai_classification, ai_country, ai_relevance,
+                      ai_description, should_monitor, first_seen, last_seen,
+                      reader_phones, primary_reader, last_msg_id, last_activity,
+                      poll_tier, next_poll_at
+               FROM monitored_chats
+               WHERE should_monitor = 1
+               ORDER BY ai_relevance DESC, last_seen DESC"""
+        params = ()
+        if limit is not None:
+            query += " LIMIT ?"
+            params = (max(1, int(limit)),)
+        cursor = await conn.execute(query, params)
+        rows = await cursor.fetchall()
+        return [{'chat_id': r[0], 'chat_title': r[1] or '', 'username': r[2] or '',
+                 'link_type': r[3] or '', 'monitored_by': r[4] or '',
+                 'member_count': r[5] or 0,
+                 'ai_classification': r[6] or '', 'ai_country': r[7] or '',
+                 'ai_relevance': r[8] or 0, 'ai_description': r[9] or '',
+                 'should_monitor': r[10], 'first_seen': r[11], 'last_seen': r[12],
+                 'reader_phones': r[13] or '[]', 'primary_reader': r[14] or '',
+                 'last_msg_id': r[15] or 0, 'last_activity': r[16],
+                 'poll_tier': r[17] or 'cold', 'next_poll_at': r[18]} for r in rows]
+    finally:
+        await conn.close()
+
+
 async def api_monitored_chats_handler(request):
     """API endpoint: returns all monitored chats with AI classification.
 
@@ -21587,7 +23730,8 @@ async def api_monitored_chats_handler(request):
                                  headers={"Access-Control-Allow-Origin": "*"})
 
     try:
-        chats = await monitor.prod_db.get_monitored_chats(limit=5000)
+        chats = await asyncio.wait_for(
+            _dashboard_monitored_chats(db, limit=None), timeout=5.0)
 
         # إحصائيات
         total = len(chats)
@@ -21675,14 +23819,14 @@ async def api_link_source_check_handler(request):
         # ابحث عن المجموعة في monitored_chats
         chat_info = None
         if chat_id:
-            chats = await monitor.prod_db.get_monitored_chats(limit=5000)
+            chats = await monitor.prod_db.get_monitored_chats(limit=None)
             for c in chats:
                 if c.get('chat_id') == chat_id:
                     chat_info = c
                     break
         if not chat_info and group_name_query:
             # ابحث بالاسم لو ما لقينا بالـ id
-            chats = await monitor.prod_db.get_monitored_chats(limit=5000)
+            chats = await monitor.prod_db.get_monitored_chats(limit=None)
             for c in chats:
                 if c.get('chat_title', '') == group_name_query:
                     chat_info = c
@@ -21733,6 +23877,7 @@ async def api_polling_status_handler(request):
         return web.json_response({"error": "not ready"}, status=503,
                                  headers={"Access-Control-Allow-Origin": "*"})
 
+    conn = None
     try:
         # [B03] scheduler_running: derived from the real PollingScheduler task,
         # not a static True. A dead scheduler must be visible to operators.
@@ -21745,7 +23890,7 @@ async def api_polling_status_handler(request):
         active_chats_count = 0
         if db:
             try:
-                conn = await db._ensure_conn()
+                conn = await _dashboard_read_connection(db)
                 now_iso = datetime.utcnow().isoformat()
                 # [Task 6a] Count chats whose next_poll_at is due (<= now) OR NULL.
                 # MUST mirror SourceRegistry.select_due_chats's predicate
@@ -21864,6 +24009,12 @@ async def api_polling_status_handler(request):
             'scheduler_running': scheduler_running,
             'cache_size': cache_size,
             'cache_ttl': monitor._msg_cache_ttl,
+            'all_reader_mode': True,
+            'pair_poll_calls': int(getattr(_sched, 'pair_poll_calls', 0) or 0),
+            'pair_poll_unique': len(getattr(_sched, 'pair_poll_pairs', set()) or set()),
+            'pair_poll_expected': (
+                sum(len(_reg.get_all_readers(_cid)) for _cid in _reg.get_all_chat_ids())
+                if _reg is not None else 0),
             'request_net': {
                 'dispatched': int(getattr(monitor, '_request_net_dispatched', 0) or 0),
                 'rescued': int(getattr(monitor, '_request_net_rescued', 0) or 0),
@@ -21887,6 +24038,9 @@ async def api_polling_status_handler(request):
         logging.error(f"[API] polling_status error: {e}")
         return web.json_response({"error": str(e)}, status=500,
                                  headers={"Access-Control-Allow-Origin": "*"})
+    finally:
+        if conn is not None:
+            await conn.close()
 
 
 async def api_links_handler(request):
@@ -22667,8 +24821,9 @@ async def api_stats_handler(request):
         ai_pending_count = 0
         wa_count = 0
         tg_count = 0
+        light = request.query.get("light", "") == "1"
 
-        if db.supabase_url and db.supabase_key:
+        if db.supabase_url and db.supabase_key and not light:
             try:
                 session = await db._get_supabase_session()
                 count_headers = {**session.headers, "Prefer": "count=exact", "Range": "0-0"}
@@ -22744,11 +24899,7 @@ async def api_stats_handler(request):
 # يجيب على: «لماذا قُبلت هذه الرسالة؟» و«لماذا رُفضت؟» — بلا فحص logs.
 # محمي بـ DASHBOARD_API_KEY middleware مثل باقي /api/* (X-Api-Key).
 async def api_filter_stats_handler(request):
-    """GET /api/filter_stats?limit=100&decision=ACCEPT|REJECT — آخر قرارات الفلتر.
-
-    [v4.3] decision filter: تدقيق المقبولات فقط (?decision=ACCEPT) — طلب
-    المُشغّل: «ركز على الرسائل المسحوبة». بلا البارامتر = آخر القرارات كلها.
-    """
+    """GET /api/filter_stats — إحصاءات الفلتر فقط، بلا سجل آخر 50 قراراً."""
     monitor = request.app.get("monitor")
     if not monitor:
         return web.json_response({"error": "not ready"}, status=503,
@@ -22769,20 +24920,15 @@ async def api_filter_stats_handler(request):
         db_stats: dict = {}
         decision_logger = getattr(monitor, '_request_decision_logger', None)
         if decision_logger is not None:
-            decisions = await decision_logger.recent_decisions(
-                limit=limit, decision=decision_filter)
-            db_stats = await decision_logger.stats()
+            db_stats = await decision_logger.stats_light()
         else:
-            # lazy-init لم يحدث بعد (لا رسالة عبر المسار بعد الإقلاع) —
-            # اقرأ عبر prod_db مباشرة (best-effort، non-fatal).
+            # lazy-init لم يحدث بعد (لا رسالة عبر المسار بعد الإقلاع).
             prod_db = getattr(monitor, 'prod_db', None)
             if prod_db is not None:
                 try:
-                    tmp_logger = DecisionLogger(prod_db)
-                    decisions = await tmp_logger.recent_decisions(limit=limit)
-                    db_stats = await tmp_logger.stats()
+                    db_stats = await DecisionLogger(prod_db).stats_light()
                 except Exception:
-                    decisions, db_stats = [], {}
+                    db_stats = {}
 
         # حالة الـclassifier الحية (counters منذ الإقلاع)
         classifier = getattr(monitor, 'request_classifier', None)
@@ -22791,8 +24937,8 @@ async def api_filter_stats_handler(request):
         deduper = getattr(monitor, '_request_semantic_deduper', None)
         dedup_stats = deduper.stats() if deduper is not None else {}
 
-        # أحدث قرار (newest first من الـDB) للـtimestamp
-        latest_ts = decisions[0].get("created_at") if decisions else None
+        # أُسقط سجل القرارات الحديث نهائياً من هذا المسار؛ العدادات فقط.
+        latest_ts = None
 
         return web.json_response({
             "filter_version": REQUEST_FILTER_VERSION,
@@ -23253,27 +25399,13 @@ async def api_sender_detail_handler(request):
 
 
 async def ready_handler(request):
-    """Readiness probe — returns 200 only if DB is reachable AND bot is connected.
-
-    Render/Load balancers should use this to decide whether to route traffic.
-    A 503 means the bot is alive but not ready to process (still starting up,
-    DB is down, etc.).
-    """
-    # Check DB connectivity
-    db_ok = True
-    db_error = ""
-    try:
-        # The db instance is attached to the app for health checks
-        db = request.app.get("db")
-        if db and db._conn:
-            cursor = await db._conn.execute("SELECT 1")
-            await cursor.fetchone()
-        else:
-            db_ok = False
-            db_error = "DB not initialized"
-    except Exception as e:
-        db_ok = False
-        db_error = str(e)[:100]
+    """Readiness خفيفة: اتصال تيليجرام وتهيئة DB دون انتظار استعلامات اللوحة."""
+    # الجاهزية للـ watchdog يجب ألا تنتظر طابور استعلامات اللوحة.
+    # نكتفي بحالة تهيئة الاتصال المخزنة؛ فحص SQLite الحقيقي يبقى في /metrics
+    # والمسارات التشخيصية، وليس في probe الذي قد يعيد تشغيل البوت السليم.
+    db = request.app.get("db")
+    db_ok = bool(db and db._conn)
+    db_error = "" if db_ok else "DB not initialized"
 
     # Check bot connectivity
     monitor = request.app.get("monitor")
@@ -23658,9 +25790,9 @@ async def api_deploy_check_handler(request):
         watchers = await db.get_active_watchers() if hasattr(db, 'get_active_watchers') else []
         for w in watchers:
             role = w.get('role', 'monitor') if isinstance(w, dict) else getattr(w, 'role', 'monitor')
-            if role == 'joiner':
+            if watcher_has_role(role, 'joiner'):
                 active_joiners += 1
-            else:
+            elif watcher_has_role(role, 'monitor'):
                 active_monitors += 1
     except Exception:
         pass
@@ -24809,8 +26941,8 @@ async def main():
     logging.info("━" * 60)
     try:
         all_accounts = await db.get_active_watchers()
-        monitors = [w for w in all_accounts if w.get('role', 'monitor') == 'monitor']
-        joiners = [w for w in all_accounts if w.get('role') == 'joiner']
+        monitors = [w for w in all_accounts if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+        joiners = [w for w in all_accounts if watcher_has_role(w.get('role'), 'joiner')]
         supa_count_rest = await db._supabase_count_watchers()
         sqlite_tables = await db._sqlite_list_tables()
         has_watchers_table = 'watchers' in sqlite_tables

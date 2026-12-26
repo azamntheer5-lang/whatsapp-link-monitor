@@ -39,15 +39,12 @@ RequestAnalysis (is_request = AI-ACCEPT + confidence ≥ threshold).
 استخدام له كقرار نهائي هو خطأ معماري (reason=v4_ai_required).
 """
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import List, Tuple, Dict, Any, Optional
 
-# ---- [v4.4.9b] عدّ كلمات المضمون — تحية/نداء boilerplate لا تُعدّ ----
-# عبارات التحية الافتتاحية: ليست مضمون الطلب — الطلب الحقيقي الذي يبدأ
-# بها (مضمونه ≤12 كلمة) يمر، بينما النص الديني/الدعائي الطويل مضمونه
-# 20+ كلمة فيُصد بالحد نفسه. المطابقة على نسخة مطبّعة (همزات موحدة +
-# بلا تشكيل) لتصطاد كل الصيغ (السلام/السَّلَام/ألسلام...).
+# ---- [v4.4.9b → v5.0.0] عدّ كلمات المضمون — تحية/نداء/دعاء/تنبيه جدية لا تُعدّ ----
 try:  # pragma: no cover - import hygiene
     from text_normalizer import _ARABIC_NORMALIZE_MAP, _ARABIC_DIACRITICS
 except ImportError:  # اختبارات نقل الملفات
@@ -61,19 +58,48 @@ _GREETING_PHRASES = (
     'السلام عليكم ورحمه الله وبركاته',
     'السلام عليكم ورحمه الله',
     'السلام عليكم',
+    'سلام عليكم',
     'وعليكم السلام ورحمه الله وبركاته',
     'وعليكم السلام',
+    'مساء الخير',
+    'صباح الخير',
+    'هاي قايز',
+    'يا جماعه الخير',
+    'الله يسعدكم',
+    'ربي يسعدكم',
+    'الله يعافيكم',
+    'الله يجزاكم خير',
+    'ويجزاكم خير',
+    'لو سمحتم',
+    'لو سمحتو',
+    'لو سمحت',
+    'مابي نصابين',
+    'ما ابي نصابين',
+    'بدون نصابين',
+    'لا تضيعون وقتي',
+    'لاتضيعون وقتي',
 )
-# نداء المخاطبين (vocative) — كلمات مخاطبة لا مضمون
-_VOCATIVE_WORDS = ('يخوان', 'اخواني', 'اخوان', 'جماعه', 'شباب')
+# نداء المخاطبين وأدوات التلطيف — كلمات مخاطبة لا مضمون
+_VOCATIVE_WORDS = (
+    'يخوان', 'ياخوان', 'اخواني', 'اخوان',
+    'ياجماعه', 'جماعه', 'ياشباب', 'شباب',
+    'يابنات', 'بنات', 'ياعيال', 'عيال', 'يارجال', 'رجال',
+    'تكفون', 'بالله', 'بليز', 'يا',
+)
+
+_EXPLICIT_V5_ANCHOR_RE = re.compile(
+    r'\b(ابي|ابغي|ابغا|اريد|ودي|بغيت|محتاج|محتاجه|احتاج|نبي|نبغي|نبغا|'
+    r'محتاجين|نحتاج|عايز|عايزه|بدي|اشتي|مطلوب|مبتلشه|مبتلش|ضايعه|ضايع|متوهق|متوهقه|'
+    r'need\s+someone|anyone\s+can|who\s+can|looking\s+for\s+someone)\b',
+    re.IGNORECASE,
+)
 
 
 def _content_word_count(clean_text: str) -> int:
-    """عدّ كلمات المضمون: التحية/النداء/التشكيل لا تدخل العدّ."""
+    """عدّ كلمات المضمون: التحية/النداء/الدعاء/التشكيل لا تدخل العدّ."""
     t = clean_text or ''
     t = t.translate(_ARABIC_NORMALIZE_MAP)
     t = _ARABIC_DIACRITICS.sub('', t)
-    # حذف عبارات التحية (الأطول أولًا) ثم كلمات النداء (word-boundary)
     t = re.sub('|'.join(
         re.escape(p) for p in sorted(_GREETING_PHRASES, key=len, reverse=True)
     ), ' ', t)
@@ -81,21 +107,44 @@ def _content_word_count(clean_text: str) -> int:
         re.escape(w) for w in _VOCATIVE_WORDS) + r')\b', ' ', t)
     return len(t.split())
 
-# [v4.4.10 — 2026-09-08] ترقية إصدار خط الأنابيب: حظر المرسلين
-# (BLOCKED_SENDER_USERNAMES في bot.py — أمر المُشغّل) + كبح تكرار الطلب
-# لكل مُرسل (12 ساعة). منطق القواعد هنا لم يتغير — العلامة تُحدِّث
-# الإصدار المُتحقَّق منه في /api/filter_stats.
-# [v4.4.11 — 2026-09-08] PRIVATE-CHAT-BLOCK (أمر المُشغّل «لا تخليه
-# يسحب من المحادثات الشخصية»): البوابة في bot.py (_on_user_message +
-# _on_raw_new_message). منطق القواعد هنا لم يتغير.
-# [v4.4.16 — 2026-09-12] RED-CONTACT (أمر المُشغّل): زر «🔴 تواصل مع
-# المرسل» + علامة استفهام أعلى تنبيه الطلب في قناة الطلبات — الضغط
-# (للمشرفين فقط عبر Bot API getChatMember) يُرسل «السلام عليكم» حرفيًا
-# إلى خاص صاحب الطلب من الرقم المراقب الملتقط (source_phone). التغيير
-# كله في bot.py (بناء الأزرار + _handle_red_contact + فرع في
-# _on_callback). منطق القواعد هنا لم يتغير — العلامة تُحدِّث الإصدار
-# المُتحقَّق منه في /api/filter_stats.
-FILTER_VERSION = "v4.4.16"
+
+def _has_explicit_v5_request_anchor(clean_text: str) -> bool:
+    """هل تحمل الرسالة مرساة طلب متكلم صريحة تسمح بسقف 18 كلمة مضمون بدل 12؟"""
+    t = (clean_text or '').translate(_ARABIC_NORMALIZE_MAP)
+    t = _ARABIC_DIACRITICS.sub('', t).lower()
+    return _EXPLICIT_V5_ANCHOR_RE.search(t) is not None
+
+
+_LONG_REQUESTER_RE = re.compile(
+    r'(\b(ابي|ابغي|ابغا|اريد|احتاج|محتاج|محتاجه|نبي|نبغي|نبغا|مطلوب|عايز|بدي|اشتي)\b|'
+    r'\bمين\b|\bمن\s+[يت]\w+|\b(?:احد|حد|شخص|تعرفون)\b|\b(?:فيه|في)\s+(?:احد|حد|شخص)\b)'
+)
+_LONG_EXECUTION_RE = re.compile(
+    r'\b(يسوي|تسوي|يحل|تحل|يكتب|تكتب|يصمم|تصمم|ينجز|تنجز|يعمل|تعمل|'
+    r'يترجم|تترجم|يفرغ|تفرغ|يبرمج|تبرمج|يدقق|تدقق|ينسق|تنسق|'
+    r'يعدل|تعدل|يظبط|تظبط|يضبط|تضبط|يراجع|تراجع|يرسم|ترسم|'
+    r'يجهز|تجهز|يشتغل|تشتغل|ينفذ|تنفذ|يصلح|تصلح|يطلع|تطلع|يستخرج|تستخرج|'
+    r'بيسوي|بيحل|بيكتب|بيلخص|بيراجع|بيساعد|يساعدني|تساعدني)\b'
+)
+_LONG_ACADEMIC_OBJECT_RE = re.compile(
+    r'\b(واجب|واجبات|تكليف|تكاليف|بحث|بحوث|مشروع|مشاريع|تقرير|تقارير|'
+    r'عرض|بوربوينت|بور\s+بوينت|باوربوينت|بوربونت|powerpoint|ppt|برزنتيشن|شرايح\s+عرض|'
+    r'ملصق|سكراتش|محاضرات|تلخيص|ملخص|ملخصات|اختبار|كويز|mcq|امسيكيو|ام\s+سي\s+كيو|فاينل|ميد|اسايمنت|هومورك|تاسك|'
+    r'رساله\s+ماجستير|بروبوزال|استبيان|مقال|كيس\s+ستدي|'
+    r'سكليف|سكاليف|عذر|اعذار|ورقه\s+عذر|تقرير\s+طبي|اجازه\s+مرضيه|'
+    r'سيره|بوستر|موقع|كود\s+(?:بايثون|جافا|مشروع|واجب)|مخطط)\b'
+)
+
+
+def _has_strong_execution_evidence(clean_text: str) -> bool:
+    """استثناء الطلب الطويل فقط بطالب خدمة وفعل تنفيذ ومفعول أكاديمي."""
+    t = normalize_text(clean_text or '')
+    return bool(_LONG_REQUESTER_RE.search(t)
+                and _LONG_EXECUTION_RE.search(t)
+                and _LONG_ACADEMIC_OBJECT_RE.search(t))
+
+
+FILTER_VERSION = "v5.0.0"
 FILTER_MODE = "ai_intent_classifier"
 
 
@@ -199,6 +248,8 @@ REQUESTER_PHRASES: List[str] = [
     # --- من/مين + فعل تنفيذ (implicit person + execution) ---
     "من يسوي", "مين يسوي", "من يعمل", "مين يعمل", "من ينجز", "مين ينجز",
     "من يحل", "مين يحل", "من يكتب", "مين يكتب", "من يجهز", "مين يجهز",
+    "من بيسوي", "مين بيسوي", "من بيحل", "مين بيحل",
+    "من بيكتب", "مين بيكتب", "من بيلخص", "مين بيلخص",
     "من يرتب", "مين يرتب", "من يصمم", "مين يصمم", "من ينفذ", "مين ينفذ",
     "من يشتغل", "مين يشتغل", "من يستلم", "مين يستلم", "من يتولى", "مين يتولى",
     "من يكمل", "مين يكمل", "من يراجع", "مين يراجع", "من يساعد", "مين يساعد",
@@ -238,7 +289,9 @@ REQUESTER_PHRASES: List[str] = [
 EXECUTION_VERBS: List[str] = [
     "يسوي", "يعمل", "ينجز", "يخلص", "يحل", "يكتب", "يجهز", "يرتب",
     "يصمم", "ينفذ", "يشتغل", "يستلم", "يتولى", "يكمل", "يراجع",
+    "يترجم", "يفرغ", "يبرمج", "يدقق", "ينسق", "يعدل", "يظبط", "يرسم",
     "يساعد", "يضبط", "يشرح", "يعلم", "ينقح",
+    "بيسوي", "بيحل", "بيكتب", "بيلخص", "بيراجع", "بيساعد",
     "يرتبه", "يخلصه", "ينجزه", "يسويه", "يحله", "يكتبه", "يجهزه",
 ]
 
@@ -312,13 +365,15 @@ SERVICE_TERMS: List[str] = [
     "تقرير ميداني", "تقرير تعاوني",
     # assignments
     "واجب", "الواجب", "واجبات", "سكليف", "اسكليف", "assignment", "تكليف",
-    "التكليف", "تكاليف",
+    "التكليف", "تكاليف", "mcq", "امسيكيو", "ام سي كيو",
     # projects
     "مشروع", "المشروع", "مشاريع", "بروجكت", "project", "مشروع تخرج",
     "مشروع جامعي", "مشروع بحثي",
     # presentations
     "عرض", "العرض", "عروض", "عرض تقديمي", "برزنتيشن", "presentation",
-    "بوربوينت", "PowerPoint", "powerpoint", "ppt", "PPT", "عرض بوربوينت",
+    "بوربوينت", "بور بوينت", "باوربوينت", "بوربونت", "PowerPoint", "powerpoint", "ppt", "PPT", "عرض بوربوينت",
+    "شرايح عرض", "محاضرات صوتية", "ملصق", "ملصق علمي", "سكراتش", "scratch",
+    "ورقة عذر", "تقرير طبي", "اجازة مرضية", "إجازة مرضية",
     # Excel / data
     "Excel", "excel", "إكسل", "اكسل", "ملف اكسل", "جداول", "SPSS", "spss",
     "MATLAB", "matlab", "Python", "python", "برمجة", "كود", "تحليل بيانات",
@@ -326,7 +381,7 @@ SERVICE_TERMS: List[str] = [
     "خريطة مفاهيم", "خريطه مفاهيم", "خريطة ذهنية", "خريطه ذهنيه",
     "mind map", "mindmap", "concept map", "مخطط",
     # studying help (as a service a person provides)
-    "مذاكرة", "شرح خصوصي", "تدقيق", "تنسيق بحث", "حل مسائل", "تنسيق",
+    "مذاكرة", "شرح خصوصي", "تدقيق", "تنسيق بحث", "حل مسائل", "تنسيق", "تلخيص", "ملخص", "ملخصات",
     "تدريس", "تعلّم", "تعلم",
     # task/work (خدمة عامة — مهمة/شغل)
     "مهمة", "المهمة", "شغل", "الشغل", "الشغلات",
@@ -449,6 +504,7 @@ ADVERTISEMENT_STRONG_SIGNALS: List[str] = [
     "مجاني", "مجانا", "هديه", "هدية", "هدية مجانية",
     "الباقة", "باقات", "اشتراك", "تقييم 5", "تقييم خمس نجوم",
     "5 نجوم", "موصى به",
+    "عندي حد", "عندي احد", "اذا تبون", "لو تبون",
 ]
 
 # plural service nouns — مع plural noun يدل على عرض تجاري (أسوي بحوث/أحل واجبات)
@@ -1348,7 +1404,7 @@ _ADMISSION_GATE_DESCRIPTION = "admission gate: REJECT-only pre-AI router (zero-s
 _ADMISSION_EN_LEXICON = (
     "anyone", "someone", "anybody", "need", "help", "tutor", "teacher",
     "doctor", "math", "homework", "hw", "assignment", "project", "exam",
-    "quiz", "essay", "research", "thesis", "report", "solve", "explain",
+    "quiz", "mcq", "essay", "research", "thesis", "report", "solve", "explain",
     "teach", "please", "want", "looking",
 )
 _ADMISSION_EN_RES = [re.compile(r'\b' + re.escape(w) + r'\b', re.IGNORECASE)
@@ -1381,7 +1437,23 @@ def admission_allowed(sig: "SignalReport", text: str = "") -> bool:
         for rx in _ADMISSION_EN_RES:
             if rx.search(n):
                 return True
+        if _ADMISSION_V5_RE.search(n):
+            return True
     return False
+
+
+_ADMISSION_V5_RE = re.compile(
+    r'\b(اشتي|عايز|عايزه|بدي|نبي|نبغي|نبغا|محتاجين|محتاجه|مطلوب|'
+    r'تحل|تسوي|تكتب|تصمم|تخلص|تنجز|تعمل|تترجم|تنسق|تلخص|تبرمج|تشتغل|تفرغ|تدقق|تجهز|تستلم|'
+    r'يترجم|يفرغ|يبرمج|يدقق|ينسق|يعدل|يظبط|تظبط|يضبط|يرسم|'
+    r'بيسوي|بيحل|بيكتب|بيلخص|بيراجع|بيساعد|mcq|امسيكيو|ام\s+سي\s+كيو|'
+    r'فاينل|ميد|تاسك|بروبوزال|استبيان|استبانه|انفوجرافيك|انفوقرافيك|بورتفوليو|'
+    r'بوربوينت|بور\s+بوينت|باوربوينت|بوربونت|powerpoint|ppt|ملصق|سكراتش|'
+    r'ورقه\s+عذر|تقرير\s+طبي|اجازه\s+مرضيه|شرايح\s+عرض|'
+    r'سيره|سي في|cv|ats|عذر|اعذار|سكليف|بوستر|بانر|لوقو|ذكاء|ثقافه|رايتنق|'
+    r'احتاج مساعده|محتاج مساعده|محتاجه مساعده|ضايعه فيه|ضايع فيه|متوهق|مبتلشه|مبتلش)\b',
+    re.IGNORECASE,
+)
 
 
 # ============================================================
@@ -1464,37 +1536,35 @@ _GUARD_BENEFICIARY_SUFFIX = 'ني'
 _GUARD_BENEFICIARY_WORDS = frozenset({'لي', 'لى', 'معي', 'ليا', 'لنا', 'الي'})
 
 # [G4] مصطلحات أكاديمية (وجود أي منها = محتوى أكاديمي).
-# ملاحظة تصميم: استُبعدت مصطلحات الميتا-الدراسية (ازمنه/قواعد/تعاريف/
-# مفاهيم/معدل/حرمان...) — أغلب ورودها في أسئلة النصائح والمعلومات
-# («كيف احفظ القواعد؟»)؛ أي طلب حقيقي عنها يحمل فعل خدمة (يشرح/يعلمني)
-# فيفلت من الحرس كله قبل G4 — الإزالة لا ترفض طلبًا حقيقيًا.
 _GUARD_ACADEMIC_TERMS = (
     'ماده', 'مواد', 'درس', 'دروس', 'محاضره', 'محاضرات', 'اختبار',
     'اختبارات', 'كويز', 'كويزات', 'واجب', 'واجبات', 'بحث', 'بحوث',
     'تقرير', 'تقارير', 'مشروع', 'مشاريع', 'مقرر', 'مقررات', 'ترم',
     'فصل دراسي', 'جامعه', 'كليات', 'كليه', 'ماجستير', 'دكتوراه',
-    'بكالوريوس', 'تحضيري', 'صيفي', 'تفاضل', 'رياضيات', 'جبر', 'احصاء',
+    'بكالوريوس', 'تحضيري', 'صيفي', 'تفاضل', 'تكامل', 'رياضيات', 'جبر', 'احصاء',
     'كيمياء', 'كيميا', 'فيزياء', 'فيزيا', 'احياء', 'بيولوجي', 'جيولوجي',
-    'انجليزي', 'عربي', 'فرنسي', 'تاريخ', 'جغرافيا', 'فلسفه', 'تخصص',
-    'مساله', 'مسائل', 'قانون', 'محاسبه', 'اقتصاد', 'اداره', 'حاسب',
-    'برمجه', 'نظم', 'شريعه', 'طب', 'تمريض', 'صيدله', 'هندسه', 'معماري',
-    'مدني', 'تربيه', 'علوم', 'لغه', 'نحو', 'بلاغه',
+    'انجليزي', 'انقلش', 'انقليزي', 'عربي', 'فرنسي', 'تاريخ', 'جغرافيا', 'فلسفه', 'تخصص',
+    'مساله', 'مسائل', 'قانون', 'محاسبه', 'اقتصاد', 'تمويل', 'اداره', 'حاسب',
+    'برمجه', 'بايثون', 'جافا', 'ماتلاب', 'اكسل', 'اوتوكاد', 'خوارزميات',
+    'نظم', 'شريعه', 'طب', 'تمريض', 'صيدله', 'هندسه', 'معماري',
+    'مدني', 'تربيه', 'علوم', 'لغه', 'نحو', 'بلاغه', 'ثقافه', 'ذكاء',
     'اسايمنت', 'هومورك', 'بروجكت', 'ايسي', 'كورس', 'كورسات', 'دبلوم',
-    'مختبر', 'عملي', 'نظري', 'منهج', 'مناهج', 'مقرر',
-    # [v4.3.1] مفردات الطالب الخليجي الناقصة (فجوة اكتشفها الفحص
-    # adversarial: «عندي امتحان ابغى مساعده» صُرفت no_academic_content
-    # لأن القائمة فيها «اختبار» فقط دون مرادفاته الشائعة)
+    'مختبر', 'عملي', 'نظري', 'منهج', 'مناهج',
     'امتحان', 'امتحانات', 'ميدتيرم', 'ميدترم', 'ميد', 'فاينل', 'فينل',
-    'بارشال', 'بارشيال', 'ويكلي', 'تسك', 'برزنتيشن', 'برزنتيشن',
-    'روبرت', 'ربورت', 'بحوثي', 'تزنيم', 'معمل',
-    # [REQ-CATCH-v4.4.9] أمر المُشغّل (2026-09-08): المترادفات الدارجة
-    # الناقصة — «لاب/لابات/اسايمت/بروجك» كانت تُصرف no_academic_content
+    'بارشال', 'بارشيال', 'ويكلي', 'تسك', 'تاسك', 'تاسكات', 'برزنتيشن', 'برزنت',
+    'بربوينت', 'بوربوينت', 'بور بوينت', 'باوربوينت', 'بوربونت', 'powerpoint', 'ppt', 'عرض',
+    'ملصق', 'سكراتش', 'scratch', 'شرايح', 'ورقه عذر', 'تقرير طبي', 'اجازه مرضيه',
+    'روبرت', 'ربورت', 'ريبورت', 'بحوثي', 'تزنيم', 'معمل',
     'لاب', 'لابات', 'لابز', 'اسايمت', 'ايسمنت', 'بروجك', 'ريضه',
+    'بروبوزال', 'بروبوزل', 'خطه بحث', 'رساله', 'اطروحه', 'كيس ستدي',
+    'مقال', 'باراقراف', 'رايتنق', 'خريطه ذهنيه', 'خريطه مفاهيم',
+    'انفوجرافيك', 'انفوقرافيك', 'بورتفوليو', 'ملف انجاز', 'استبيان', 'استبانه',
+    'سيره', 'سي في', 'cv', 'سيفيات', 'ats', 'عذر', 'اعذار', 'سكليف', 'سكاليف',
+    'بوستر', 'بانر', 'بروشور', 'لوقو', 'فيديو', 'مونتاج', 'كود',
+    'assignment', 'homework', 'project', 'presentation', 'report', 'quiz', 'mcq', 'امسيكيو', 'ام سي كيو', 'exam', 'lab', 'task',
 )
 
-# [G5] مصطلحات إدارية/جدولة (+ [v4.3.1] مواقع الحرم: صاله/مبنى/قاعه/مكتب —
-# أسئلة «وين صالة 12؟» إدارية موقعية؛ أي طلب حقيقي يقترن بموقع يحمل فعل
-# خدمة (يشرح/خصوصي...) فيفلت من الحرس قبل G5)
+# [G5] مصطلحات إدارية/جدولة
 _GUARD_ADMIN_TERMS = (
     'شعبه', 'شعب', 'سكشن', 'سيكشن', 'جدول', 'تسجيل', 'قفل', 'يقفل',
     'مليان', 'فاضي', 'سحب', 'انسحاب', 'الغاء', 'حذف ماده', 'اضافه',
@@ -1508,17 +1578,29 @@ _GUARD_ADMIN_MARKERS = (
     'ضبط', 'وين', 'وش', 'كيف', 'متى', 'هل', 'فتح', 'فتحوا', 'طلع',
 )
 
-# --- صمام الأمان: أفعال الخدمة للمرسل (وجودها = طلب حقيقي محتمل،
-# لا تلمسه البوابات أبدًا؛ لاحظ استثناء «يدرس» المجردة — التشخيص
-# الإنتاجي أثبت أن «الي يدرس فيها دكتور نايف» وصفٌ لا طلب) ---
+# --- صمام الأمان: أفعال الخدمة للمرسل (مذكر + مؤنث + مصادر + استغاثة عمل) ---
 _GUARD_SERVICE_ESCAPES = (
-    'يشرح', 'يشرحلي', 'اشرح', 'شرحو', 'يشرحو', 'شرحا', 'يعلم',
-    'يعلمني', 'علمني', 'ادرسني', 'يدرسني', 'خصوصي', 'خصوصيه',
-    'يحل', 'يحلها', 'يحللي', 'يسوي', 'يسويها', 'يسوها', 'ينجز',
-    'ينجزها', 'يكتب', 'يكتبها', 'اكتبلي', 'يرسم', 'يبرمج', 'يترجم',
-    'يخلص', 'يخلصها', 'يحله', 'حليها', 'حللي', 'يساعدني', 'ينفذ لي',
+    'يشرح', 'يشرحلي', 'تشرح', 'تشرحلي', 'اشرح', 'شرحو', 'يشرحو', 'شرحا', 'يعلم',
+    'يعلمني', 'تعلمني', 'علمني', 'ادرسني', 'يدرسني', 'تدرسني', 'خصوصي', 'خصوصيه',
+    'يحل', 'يحلها', 'يحللي', 'يحله', 'تحل', 'تحلها', 'تحللي', 'تحله',
+    'يسوي', 'يسويها', 'يسويلي', 'يسويه', 'يسوها', 'تسوي', 'تسويها', 'تسويلي', 'تسويه',
+    'ينجز', 'ينجزها', 'ينجزلي', 'تنجز', 'تنجزها',
+    'يكتب', 'يكتبها', 'يكتبلي', 'اكتبلي', 'تكتب', 'تكتبها', 'تكتبلي',
+    'يصمم', 'يصمملي', 'يصممها', 'تصمم', 'تصمملي', 'تصممها',
+    'يعمل', 'يعملي', 'تعمل', 'تعملي',
+    'يرسم', 'ترسم', 'يبرمج', 'تبرمج', 'يكود', 'يترجم', 'تترجم',
+    'يخلص', 'يخلصها', 'يخلصلي', 'تخلص', 'تخلصها',
+    'ينسق', 'ينسقلي', 'تنسق', 'يفرغ', 'تفرغ', 'يدقق', 'تدقق', 'يحلل', 'تحلل',
+    'يشتغل', 'تشتغل', 'يجهز', 'تجهز', 'يستلم', 'تستلم', 'يمسك', 'تمسك', 'يصلح',
+    'حليها', 'حللي', 'يساعدني', 'تساعدني', 'ينفذ', 'ينفذها', 'ينفذ لي',
     'يشرحو لي', 'اشرحوا', 'علّمني', 'شرح لي', 'حل لي',
-    'يلخص', 'يلخصها', 'لخصلي', 'يراجع', 'يراجعها', 'يدربني',
+    'يلخص', 'يلخصها', 'لخصلي', 'تلخص', 'تلخصها', 'يراجع', 'يراجعها', 'يدربني',
+    'بيسوي', 'بيحل', 'بيكتب', 'بيلخص', 'بيراجع', 'بيساعد', 'بيساعدني',
+    'مطلوب حل', 'مطلوب تصميم', 'مطلوب كتابه', 'مطلوب ترجمه', 'مطلوب تنسيق',
+    'محتاج تصميم', 'ابي تصميم', 'ابغي تصميم', 'محتاج ترجمه', 'ابي ترجمه',
+    'احتاج تنسيق', 'محتاج كتابه', 'احتاج مساعده', 'محتاج مساعده', 'محتاجه مساعده',
+    'ضايعه فيه', 'ضايع فيه', 'متوهق فيه', 'متوهقه فيه',
+    'need someone to', 'anyone can solve', 'who can solve', 'looking for someone to',
 )
 
 # [v4.3.1] أنماط إضافية من فحص adversarial مستقل (تحصين الحرس):
@@ -1708,6 +1790,7 @@ async def analyze_request_v4(
     admission_gate: bool = False,
     chatter_guard: bool = True,
     db_dedup: bool = True,
+    background_log: bool = False,
 ) -> RequestAnalysis:
     """يحلل الرسالة عبر Intent Classification Engine v4.0→v4.3.
 
@@ -1735,6 +1818,22 @@ async def analyze_request_v4(
     from text_normalizer import normalize as _normalize_stage1
     from filter_store import text_hash_of
 
+    async def _emit_log(t_val: str, r_val: RequestAnalysis,
+                        dk: str = "", err_d: str = "") -> None:
+        if decision_logger is None:
+            return
+        if background_log:
+            try:
+                asyncio.create_task(_log_decision_safe(
+                    decision_logger, t_val, r_val, chat_id, msg_id,
+                    source_phone, dedup_kind=dk, error_detail=err_d))
+            except Exception:
+                pass
+        else:
+            await _log_decision_safe(
+                decision_logger, t_val, r_val, chat_id, msg_id,
+                source_phone, dedup_kind=dk, error_detail=err_d)
+
     res = RequestAnalysis(threshold=threshold)
 
     # ---- بوابة 0: نص فارغ ----
@@ -1742,7 +1841,7 @@ async def analyze_request_v4(
         res.reason = "empty"
         res.intent_type = "empty"
         res.decision_path = "empty"
-        await _log_decision_safe(decision_logger, text or "", res, chat_id, msg_id, source_phone)
+        await _emit_log(text or "", res)
         return res
 
     # ---- المرحلة 1: تنظيف أولي ----
@@ -1752,7 +1851,7 @@ async def analyze_request_v4(
         res.intent_type = "empty"
         res.decision_path = "empty"
         res.text_hash = text_hash_of(text)
-        await _log_decision_safe(decision_logger, text, res, chat_id, msg_id, source_phone)
+        await _emit_log(text, res)
         return res
     res.text_hash = text_hash_of(text)
 
@@ -1762,7 +1861,7 @@ async def analyze_request_v4(
         res.intent_type = "relay_repost"
         res.decision_path = "relay_wrapper"
         res.confidence = 0.01
-        await _log_decision_safe(decision_logger, text, res, chat_id, msg_id, source_phone)
+        await _emit_log(text, res)
         return res
 
     # ---- [v4.4.9b] بوابة حد الكلمات — أمر المُشغّل (2026-09-08): ----
@@ -1773,12 +1872,17 @@ async def analyze_request_v4(
     # تجارب منشورة) مضمونها 20+ كلمة يحتوي مصادفةً أفعال تنفيذ + كلمات
     # طالب، بينما الطلب الحقيقي 3–12 كلمة مضمونًا. (بعد relay-wrapper
     # للحفاظ على كشف إعادة نشر البوتات الناقلة).
-    if _content_word_count(nt.clean) > 12:
+    _wc = _content_word_count(nt.clean)
+    _strong_long_request = (
+        18 < _wc <= 45 and _has_strong_execution_evidence(nt.clean))
+    _max_wc = 45 if _strong_long_request else (
+        18 if (_wc <= 18 and _has_explicit_v5_request_anchor(nt.clean)) else 12)
+    if _wc > _max_wc:
         res.reason = "request_too_long"
         res.intent_type = "too_long"
         res.decision_path = "word_count_gate"
         res.confidence = 0.0
-        await _log_decision_safe(decision_logger, text, res, chat_id, msg_id, source_phone)
+        await _emit_log(text, res)
         return res
 
     # ---- [v4.2] persistent decision dedup (chat_id, msg_id) ----
@@ -1792,8 +1896,7 @@ async def analyze_request_v4(
                 res.intent_type = "duplicate"
                 res.decision_path = "persistent_dedup"
                 res.confidence = 0.0
-                await _log_decision_safe(decision_logger, text, res,
-                                         chat_id, msg_id, source_phone)
+                await _emit_log(text, res)
                 return res
         except Exception:
             pass  # فشل الفهرس/الـDB لا يكسر المسار أبدًا
@@ -1807,9 +1910,7 @@ async def analyze_request_v4(
             res.decision_path = "semantic_dedup"
             res.dedup_kind = dup.kind
             res.confidence = 0.0
-            await _log_decision_safe(
-                decision_logger, text, res, chat_id, msg_id, source_phone,
-                dedup_kind=dup.kind)
+            await _emit_log(text, res, dk=dup.kind)
             return res
 
     # ---- استخراج الإشارات (hints — demoted keyword engine) ----
@@ -1845,7 +1946,7 @@ async def analyze_request_v4(
         res.intent_type = "no_signals"
         res.decision_path = "admission_gate"
         res.confidence = 0.0
-        await _log_decision_safe(decision_logger, text, res, chat_id, msg_id, source_phone)
+        await _emit_log(text, res)
         return res
 
     # ---- [v4.3] CHATTER GUARD: أنماط سوالف مؤكدة من الإنتاج ----
@@ -1859,8 +1960,7 @@ async def analyze_request_v4(
             res.intent_type = guard_reason
             res.decision_path = "chatter_guard"
             res.confidence = 0.0
-            await _log_decision_safe(decision_logger, text, res,
-                                     chat_id, msg_id, source_phone)
+            await _emit_log(text, res)
             return res
 
     # ---- المرحلة 2/3: AI Intent Classification (القرار الأساسي) ----
@@ -1873,8 +1973,7 @@ async def analyze_request_v4(
         res.ai_reason = "no AI providers configured (REQUEST_FILTER cannot accept without AI)"
         res.ai_error = "no AI providers configured (OPENAI_API_KEY / AI_KEY_2..8 all empty)"
         res.seeker_confidence = _seeker_confidence_int(sig, False, 0.0)
-        await _log_decision_safe(decision_logger, text, res, chat_id, msg_id, source_phone,
-                                 error_detail=res.ai_error)
+        await _emit_log(text, res, err_d=res.ai_error)
         return res
 
     decision = await classifier.classify(
@@ -1905,8 +2004,7 @@ async def analyze_request_v4(
         res.intent_type = decision.category or "ai_error"
         res.decision_path = "ai"
         res.seeker_confidence = _seeker_confidence_int(sig, False, 0.0)
-        await _log_decision_safe(decision_logger, text, res, chat_id, msg_id, source_phone,
-                                 error_detail=decision.error or "")
+        await _emit_log(text, res, err_d=decision.error or "")
         return res
 
     accepted = (decision.decision == "ACCEPT") and (decision.confidence >= threshold)
@@ -1929,7 +2027,7 @@ async def analyze_request_v4(
             res.reason = decision.reason
         res.seeker_confidence = _seeker_confidence_int(sig, False, decision.confidence)
 
-    await _log_decision_safe(decision_logger, text, res, chat_id, msg_id, source_phone)
+    await _emit_log(text, res)
     return res
 
 
